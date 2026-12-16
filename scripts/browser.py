@@ -1,0 +1,230 @@
+"""Find a browser that the browser-based hotel scripts can drive (Chrome DevTools Protocol).
+
+Order (the first that answers wins):
+  1. FTP_CDP_URL: an address you give, "http://127.0.0.1:9222" or "9222".
+  2. agent-browser (https://github.com/vercel-labs/agent-browser), if it is on PATH: the tool starts
+     its own session "ftp" in a WINDOWED browser placed off-screen and asks it for the address.
+  3. A browser that already listens on a common debugging port (9222, 9223, 9229). This can be a
+     browser you started yourself, with your own profile and logins: the scripts open, use and close
+     their own tabs in it.
+  4. An installed Chrome, Chromium or Edge: started with the tool's own profile in an off-screen
+     window (never your everyday profile). The profile is kept between runs, in the temp folder,
+     and the browser stays open for the next run.
+
+Why windowed and not headless: in a test on 16 Dec 2026, Booking.com sent headless Chrome a search
+page with no hotels in it (0 results, no error), and sent the same page with 15-25 hotels to a
+windowed Chrome. A headless browser therefore gives a quiet wrong answer, not an error. Every probe
+returns a note when it finds a headless browser, and the scripts print it.
+
+The scripts never attach to a browser you did not point them at, except the common ports in step 3.
+Set FTP_CDP_URL=off to disable step 3 and 4 (agent-browser or your own address only).
+
+    python browser.py            # show which browser would be used, then stop
+    python browser.py --selftest # offline checks
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+COMMON_PORTS = (9222, 9223, 9229)
+AB_SESSION = "ftp"
+OFFSCREEN = "--window-position=-32000,-32000"
+
+
+class NoBrowser(RuntimeError):
+    pass
+
+
+def _version(base, timeout=3):
+    """GET <base>/json/version; returns the dict or None."""
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/json/version", timeout=timeout) as r:
+            d = json.load(r)
+        return d if "Browser" in d else None
+    except Exception:
+        return None
+
+
+def _base(addr):
+    """Accept '9222', '127.0.0.1:9222', 'http://..', 'ws://host:port/devtools/browser/..'."""
+    a = str(addr).strip()
+    if a.isdigit():
+        return f"http://127.0.0.1:{a}"
+    if a.startswith(("ws://", "wss://")):
+        hostport = a.split("://", 1)[1].split("/", 1)[0]
+        return f"http://{hostport}"
+    if "://" not in a:
+        return f"http://{a}"
+    return a.rstrip("/")
+
+
+def port_of(base):
+    return int(base.rsplit(":", 1)[1].split("/")[0])
+
+
+def headless_note(ver):
+    ua = (ver or {}).get("User-Agent", "")
+    if "HeadlessChrome" in ua:
+        return ("this browser runs headless: Booking.com returned no hotels to headless Chrome in testing. "
+                "Use a windowed browser (agent-browser --headed, or let the tool start Chrome).")
+    return None
+
+
+def _from_setting():
+    return os.environ.get("FTP_CDP_URL", "").strip()
+
+
+def _agent_browser():
+    exe = shutil.which("agent-browser")
+    if not exe:
+        return None
+    def ab(*args, timeout=60):
+        return subprocess.run([exe, "--session", AB_SESSION, *args], capture_output=True, text=True,
+                              timeout=timeout, encoding="utf-8", errors="replace")
+    r = ab("get", "cdp-url", timeout=15)
+    url = (r.stdout or "").strip().splitlines()[-1:] if r.returncode == 0 else []
+    if not (url and url[0].startswith("ws")):
+        ab("--headed", "--args", OFFSCREEN, "open", "about:blank")
+        r = ab("get", "cdp-url", timeout=15)
+        url = (r.stdout or "").strip().splitlines()[-1:] if r.returncode == 0 else []
+    if url and url[0].startswith("ws"):
+        return _base(url[0])
+    return None
+
+
+def _installed_chrome():
+    cands = []
+    if sys.platform == "win32":
+        for root in (os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                     os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                     os.environ.get("LOCALAPPDATA", "")):  # per-user Chrome install dir
+            cands += [os.path.join(root, r"Google\Chrome\Application\chrome.exe"),
+                      os.path.join(root, r"Chromium\Application\chrome.exe"),
+                      os.path.join(root, r"Microsoft\Edge\Application\msedge.exe")]
+    elif sys.platform == "darwin":
+        cands += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+    else:
+        cands += [shutil.which(n) or "" for n in ("google-chrome", "google-chrome-stable", "chromium",
+                                                   "chromium-browser", "microsoft-edge")]
+    return next((c for c in cands if c and os.path.exists(c)), None)
+
+
+def _free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
+    return p
+
+
+def _launch(exe):
+    prof = os.path.join(tempfile.gettempdir(), "free-travel-pricing-browser")
+    os.makedirs(prof, exist_ok=True)
+    # Chrome writes DevToolsActivePort in its profile: reuse a browser still running from a
+    # previous run (a second launch on the same profile hands off to it and ignores our port)
+    try:
+        with open(os.path.join(prof, "DevToolsActivePort")) as f:
+            old = f"http://127.0.0.1:{int(f.readline().strip())}"
+        if _version(old, timeout=2):
+            return old, None
+    except (OSError, ValueError):
+        pass
+    port = _free_port()
+    args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", OFFSCREEN,
+            "--window-size=1280,900", "--no-first-run", "--no-default-browser-check", "about:blank"]
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return None, "no display: a windowed browser cannot start here (try xvfb-run, or agent-browser --headed)"
+    kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen(args, **kw)
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(20):
+        time.sleep(0.5)
+        if _version(base):
+            return base, None
+    return None, "started the browser but it did not answer on its debugging port"
+
+
+def find(launch=True):
+    """Return (base_url, how, version_dict, note). Raises NoBrowser with setup steps."""
+    want = _from_setting()
+    if want and want.lower() != "off":
+        base = _base(want)
+        v = _version(base)
+        if not v:
+            raise NoBrowser(f"FTP_CDP_URL / browser setting points at {base}, but nothing answers there.")
+        return base, "your setting", v, headless_note(v)
+    base = _agent_browser()
+    if base:
+        v = _version(base)
+        if v:
+            return base, "agent-browser", v, headless_note(v)
+    if want.lower() != "off":
+        for p in COMMON_PORTS:
+            v = _version(f"http://127.0.0.1:{p}", timeout=1)
+            if v:
+                return f"http://127.0.0.1:{p}", f"browser already on port {p}", v, headless_note(v)
+        exe = _installed_chrome() if launch else None
+        if exe:
+            base, err = _launch(exe)
+            if base:
+                v = _version(base)
+                return base, f"started {os.path.basename(exe)} (empty profile, off-screen)", v, headless_note(v)
+            raise NoBrowser(err)
+    raise NoBrowser(
+        "no browser found. This script reads hotel pages in a real browser. Do one of:\n"
+        "  - install agent-browser:  npm i -g agent-browser && agent-browser install\n"
+        "  - install Google Chrome, Chromium or Microsoft Edge\n"
+        "  - start a browser yourself with --remote-debugging-port=9222 and set FTP_CDP_URL=9222\n"
+        "The keyless hotel search (best_hotels.py) needs no browser.")
+
+
+def port(launch=True, quiet=False):
+    """Port number for scripts that take --port. Prints which browser on stderr unless quiet."""
+    base, how, v, note = find(launch=launch)
+    if not quiet:
+        print(f"browser: {how} ({(v or {}).get('Browser', '?')}) at {base}", file=sys.stderr)
+        if note:
+            print(f"⚠️ {note}", file=sys.stderr)
+    return port_of(base)
+
+
+def _selftest():
+    assert _base("9222") == "http://127.0.0.1:9222"
+    assert _base("127.0.0.1:9333") == "http://127.0.0.1:9333"
+    assert _base("ws://127.0.0.1:54335/devtools/browser/abc") == "http://127.0.0.1:54335"
+    assert _base("http://localhost:9222/") == "http://localhost:9222"
+    assert port_of("http://127.0.0.1:54335") == 54335
+    assert headless_note({"User-Agent": "Mozilla/5.0 HeadlessChrome/157.0.0.0"})
+    assert headless_note({"User-Agent": "Mozilla/5.0 Chrome/157.0.0.0"}) is None
+    os.environ["FTP_CDP_URL"] = "127.0.0.1:1"  # nothing listens on port 1
+    try:
+        find()
+        raise AssertionError("a dead FTP_CDP_URL must raise")
+    except NoBrowser as e:
+        assert "nothing answers" in str(e)
+    finally:
+        del os.environ["FTP_CDP_URL"]
+    print("ALL TESTS PASSED")
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    if "--selftest" in sys.argv:
+        _selftest()
+    else:
+        try:
+            base, how, v, note = find()
+            print(f"{how}: {v.get('Browser')} at {base}")
+            if note:
+                print(f"⚠️ {note}")
+        except NoBrowser as e:
+            sys.exit(str(e))

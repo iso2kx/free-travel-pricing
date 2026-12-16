@@ -1,0 +1,104 @@
+---
+name: free-travel-pricing
+description: "Use when comparing hotels or pricing flights. Live, free, no keys."
+version: 2.0.0
+license: MIT
+compatibility: "Python 3.10+ and network access. Optional: a Chromium browser (agent-browser, Chrome or Edge) for hotel_verify.py and tripcom_value.py; ffmpeg for tripcom_value.py --photos."
+metadata:
+  tags: [hotels, hotel-comparison, photos, flights, booking, agoda, trip-com, wego, trivago, hotelist, google-flights]
+---
+
+# Free Travel Pricing (flights + hotels)
+
+Compare the same hotel across Booking.com, Agoda and Trip.com (live, needs a browser), and judge
+hotels from one image of their photos, prices and review ratings (Trivago and Hotelist, no browser).
+Hotels without a browser merge Wego, Skiplagged and Trivago.
+Flights merge Google Flights (via the `fli` library) and Wego, airline-sold fares only by default;
+`--agencies` adds Kiwi.com, Skiplagged and agencies on Wego. No API key or account.
+Read `README.md` for setup and known limits.
+
+The rules below are for an AI agent that uses this skill to answer travel questions.
+
+## First step: settings
+Prices use the traveller's currency and home market. Set them once:
+```bash
+python3 scripts/settings.py init          # questionnaire (interactive terminal only)
+python3 scripts/settings.py set currency EUR
+python3 scripts/settings.py set country DE
+python3 scripts/settings.py show          # each value and where it came from
+```
+Order of precedence: command-line flag > `FTP_<KEY>` environment variable > settings file > default.
+An agent or a cron job never sees a prompt: it gets the defaults and one notice line on stderr.
+
+## Commands (run from the skill directory)
+```bash
+# Flights, airline-sold fares from Google + Wego, merged by flight number (~40 s; --no-wego faster)
+python3 scripts/best_fares.py JFK LHR 2027-03-10
+python3 scripts/best_fares.py JFK LHR 2027-03-10 2027-03-17 --adults 2 --children 1
+python3 scripts/best_fares.py JFK LHR 2027-03-10 --flex 3          # cheapest day within +/-3
+python3 scripts/best_fares.py JFK LHR 2027-03-10 --bags 1          # adds the checked-bag fee
+#   filters: --cabin --max-stops --airlines --depart-after/--before --no-self-transfer
+#            --agencies (adds Kiwi, Skiplagged, agencies) --sort duration --ground --no-wego --json
+# Hotels, merged by property, whole-stay totals; --confirm N checks rooms live, with tax
+python3 scripts/best_hotels.py Paris 2027-05-01 2027-05-04 --adults 2 --confirm 3
+#   filters: --private --min-review --min-stars --max-night --type --near lat,lon --sort value|score|distance
+# Single sources
+python3 scripts/flight_prices.py JFK LHR 2027-03-10 --top 8        # Google only; --insight = price level
+python3 scripts/kiwi.py JFK LHR 2027-03-10 --bags 1                # bag fee per flight
+python3 scripts/wego.py JFK LHR 2027-03-10 --sellers               # who sells each fare
+python3 scripts/skiplagged.py flights JFK ORD 2027-03-10           # incl. hidden-city fares
+# Other tools
+python3 scripts/split_tickets.py JFK BKK 2027-03-10                # self-transfer via hubs vs one ticket
+python3 scripts/multicity_prices.py JFK:LHR:2027-03-10 CDG:JFK:2027-03-20
+python3 scripts/explore.py JFK 2027-03-10 --region europe --max-price 500   # needs a fli 0.11 venv (README)
+python3 scripts/discover.py JFK 2027-03-10 --dests LHR,CDG,LIS     # slower, no extra venv
+python3 scripts/fare_watch.py JFK LHR 2027-03-10 --below 400       # cron-safe; exit 3 = alert
+python3 scripts/scan_legs.py "[('JFK','LHR','2027-03-10')]"        # empty route vs Google fault
+python3 scripts/tripcom_flights.py LIS LHR 2027-04-17 --top 10      # checked-bag allowance per fare
+python3 scripts/trip_planner.py FRA Lisbon:LIS:2027-04-14:2027-04-17   # flights + hotels total
+# Hotel photos and review ratings (no browser)
+python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --hotelist   # numbered photo grid
+python3 scripts/hotelist.py search Lisbon --max-usd 150             # review pros and cons
+python3 scripts/hotel_fares.py Lisbon 2027-04-14 2027-04-17 1 8 --merchants   # Google Hotels sellers
+# Optional, needs a browser (scripts/browser.py finds or starts one; see README)
+python3 scripts/hotel_verify.py "Lisbon, Portugal" 2027-04-14 2027-04-17 --adults 2 --private --min-score 8   # same hotel, 3 sites
+python3 scripts/tripcom_value.py area "Wuhan, Hubei, China" "Jianghan Road" 2027-04-14 2027-04-17   # near a metro stop
+python3 scripts/tripcom_value.py inspect 2027-04-14 2027-04-17 <hotelId> --photos
+```
+
+## Rules for answers
+1. **Use `best_fares.py` for flight questions.** It shows airline-sold fares only, by default.
+   Use `--agencies` only when the user asks for agency fares.
+2. **With `--agencies`, name the seller.** Each row says `(airline)` or `(agency)`; Kiwi.com and
+   Skiplagged are agencies. Quote the "cheapest airline-direct" line too. Tell the user that
+   changes and refunds go through the agency, and that some agencies change the price after
+   payment. The tool does not rate agencies; do not call one safe or unsafe.
+3. **Say SELF-TRANSFER when a row is marked.** Separate tickets give no protection for a missed
+   connection, and the traveller collects and re-checks bags.
+4. **Never suggest hidden-city fares with checked bags or on a return ticket.**
+5. **An empty Google result is often a fault, not an empty route.** Never report "no flights" from
+   one empty search; the output says FAULT when this happens, and other sources still answer.
+   `scan_legs.py` tells a real empty route from a fault.
+6. **Prices are totals for the whole party** in the configured currency. Rows marked
+   `child total est.` (Wego) and hotel prices marked `+tax` (Skiplagged) are estimates: say so.
+7. **Quote a hotel as bookable only when its row is marked ✓** (rooms checked live) or comes
+   from `hotel_verify.py`. Separate dorm beds and capsules from private rooms; `--private` removes
+   them. When `hotel_verify.py` shows `↳` lines, give the user each site's price for that hotel.
+8. **Prices change.** Re-check before booking, and give the printed booking link, not a site name.
+9. **Do not upgrade `fli`** past 0.9.0 (`pip install flights==0.9.0`). Version 0.11 reads fewer results
+   and refuses multi-city searches. `explore.py` alone uses 0.11, from its own environment.
+10. **Look at the photo grid before you recommend a hotel.** `hotel_compare.py` prints the path of
+    one image with a numbered photo of each hotel. Open it and use the photos to reject hotels that
+    look dated, dark or run-down. Say that each hotel has one photo, usually of its best room.
+11. **Ask before you use a browser tool.** The terms of Booking.com and Agoda do not allow automated
+    access, and Trip.com's `robots.txt` blocks the pages that `tripcom_value.py` and
+    `tripcom_flights.py` read. Tell the user this, and run `hotel_verify.py`, `tripcom_value.py`
+    or `tripcom_flights.py` only when the user agrees. Never run them from a scheduled job.
+12. **Google Hotels prices (`hotel_fares.py`, `trip_planner.py`) ignore the number of adults.** Say so,
+    and confirm the price with a live room check before the user books.
+
+## Tests (offline, no network)
+```bash
+cd scripts && python3 test_best_fares.py && python3 test_settings_hotels.py && python3 test_gflink.py && python3 test_error_envelope.py
+python3 browser.py --selftest && python3 hotel_compare.py --selftest && python3 tripcom_value.py selftest && python3 tripcom_flights.py selftest
+```

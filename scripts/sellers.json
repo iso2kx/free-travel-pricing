@@ -1,0 +1,127 @@
+{
+  "about": "Which booking sites belong to the airline itself (first party). Every other seller counts as an agency. No ratings are stored: check an agency yourself before you buy.",
+  "coverage": "Built from flight searches in South-East Asia and Europe (Dec 2026). An airline site that is not listed shows as an agency unless its name matches an airline in the search: add it to airline_direct.",
+  "airline_direct": [
+    "ana.co.jp",
+    "jal.com",
+    "airasia.com-fd",
+    "airasia.com-xj",
+    "airasia.com",
+    "goindigo.in",
+    "srilankan.com",
+    "flyasiana.com",
+    "sichuanair.com",
+    "miat.com",
+    "singaporeair.com",
+    "flyscoot.com",
+    "jetstar.com",
+    "cebupacificair.com",
+    "vietjetair.com",
+    "vietnamairlines.com",
+    "thaiairways.com",
+    "malaysiaairlines.com",
+    "qantas.com",
+    "emirates.com",
+    "qatarairways.com",
+    "easyjet.com",
+    "worldwide.easyjet.com",
+    "ryanair.com",
+    "aireuropa.com",
+    "flytap.com",
+    "lufthansa.com",
+    "britishairways.com",
+    "vueling.com",
+    "iberia.com",
+    "airfrance.com",
+    "klm.com",
+    "wizzair.com",
+    "united.com",
+    "delta.com",
+    "aa.com",
+    "jetblue.com",
+    "turkishairlines.com",
+    "cathaypacific.com"
+  ],
+  "agencies": {
+    "edreams.com": {
+      "name": "eDreams",
+      "aliases": [
+        "sg.edreams.com",
+        "odigeo.com"
+      ]
+    },
+    "trip.com": {
+      "name": "Trip.com",
+      "aliases": [
+        "english.ctrip.com",
+        "ctrip.com"
+      ]
+    },
+    "kiwi.com": {
+      "name": "Kiwi.com",
+      "note": "sells self-transfer combos"
+    },
+    "12go.asia": {
+      "name": "12Go"
+    },
+    "agoda.com": {
+      "name": "Agoda"
+    },
+    "mytrip.com": {
+      "name": "Mytrip"
+    },
+    "flightnetwork.com": {
+      "name": "FlightNetwork"
+    },
+    "gotogate.com": {
+      "name": "Gotogate",
+      "aliases": [
+        "gotogate.sg"
+      ]
+    },
+    "sky-tours.com": {
+      "name": "Sky-Tours"
+    },
+    "booking.com": {
+      "name": "Booking.com"
+    },
+    "waya.travel": {
+      "name": "WAYA"
+    },
+    "travomint.com.sg": {
+      "name": "Travomint"
+    },
+    "kissandfly.com": {
+      "name": "Kissandfly"
+    },
+    "iwofly.com": {
+      "name": "iWofly"
+    },
+    "traveloka.com": {
+      "name": "Traveloka"
+    },
+    "airpaz.com": {
+      "name": "Airpaz"
+    },
+    "hopegoo.com": {
+      "name": "HopeGoo",
+      "aliases": [
+        "en.hopegoo.com"
+      ]
+    },
+    "sembo.com": {
+      "name": "Sembo"
+    },
+    "tripair.com": {
+      "name": "Tripair",
+      "aliases": [
+        "tripair.de",
+        "tripair.nl"
+      ]
+    },
+    "omio.com": {
+      "name": "Omio",
+      "note": "sells buses and trains too; best_fares drops those unless --ground"
+    }
+  }
+}

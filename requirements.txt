@@ -1,0 +1,5 @@
+flights==0.9.0      # Google Flights engine (fli). Do not upgrade: see README "Known limits".
+curl_cffi>=0.7      # gf_page.py (Google results page fallback), tripcom_flights.py
+primp>=1.3          # hotel_fares.py (Google Hotels page fetch, TLS verified)
+selectolax>=0.4     # hotel_fares.py (HTML parser)
+Pillow>=10          # hotel_compare.py (photo grid)

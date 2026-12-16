@@ -1,0 +1,288 @@
+# free-travel-pricing
+
+Compare the same hotel across booking sites, and let an AI agent judge hotels from their photos
+and review ratings. Flights come from the airlines' own fares. No API key and no account.
+
+It is a skill for AI agents (a `SKILL.md` file plus Python scripts). The scripts also work as
+normal command-line tools.
+
+## What it does
+
+### 1. The same hotel on Booking.com, Agoda and Trip.com
+
+`hotel_verify.py` opens each site in a browser, reads the live room prices for your dates, and
+matches the same property across the sites. One line per hotel, with the other sites below it
+(`↳`). Filters for private rooms, guest score, stars, distance and free cancellation apply to
+every site.
+
+![The same hotel on Booking.com, Agoda and Trip.com](assets/hotel-sites.png)
+
+In this run, Secret Patio Lisbon cost EUR 131 on Agoda and EUR 135 on Trip.com, and EasyHotel
+Lisbon cost EUR 207 on Trip.com and EUR 246 on Agoda. The tool needs a browser (see
+[Optional: browser tools](#optional-browser-tools)) and has a terms-of-use warning.
+
+`best_hotels.py` does a similar merge without a browser, from Wego, Skiplagged and Trivago, with
+whole-stay prices including tax.
+
+### 2. Hotel photos and review ratings for an AI agent
+
+`hotel_compare.py` makes one image with a numbered photo, the price and the review score of each
+hotel. With `--hotelist` it adds review ratings (cleanliness, newness, ambiance, amenities) and the
+good and bad points that guests mention. An agent with vision opens the image and removes hotels
+that look dated, dark or run-down before it recommends one. No browser is needed.
+
+![Six Lisbon hotels in one image: photo, price and review score](assets/compare.png)
+
+The text output for the same search, for the agent to read:
+
+```text
+ 1. EUR    279 stay  review 8.3 (4,321)  Smy Lisboa  |  2.7 km to Saint George's Castle
+      Hotelist: cleanliness 9.2, newness 8.6, ambiance 8.8, amenities 8.2
+      + 😊 Very nice and clean hotel | 🛏️ Super nice beds and pillows | 🧹 Daily fresh towels and tidy rooms
+      - 🔊 Extremely loud outside noise
+```
+
+### 3. Flights: airline fares only
+
+`best_fares.py` asks Google Flights and Wego at the same time and merges the results by flight
+number. By default it shows only fares that the airline sells itself.
+
+![Airline-direct fares from Google Flights and Wego](assets/flights.png)
+
+Why airline fares only: in a test on 12 Dec 2026, the cheapest result on three of four routes
+came from a travel agency. One of these agencies has many public reports of a higher price after
+payment. A fare from the airline is a price that you can trust, and you change or refund it with
+the airline. `--agencies` adds agency fares (Kiwi.com, Skiplagged and agencies on Wego), each
+labelled.
+
+Other flight features:
+
+- Return trips, children, cabin class, stops, airlines and time-of-day filters.
+- `SELF-TRANSFER` warnings for connections on separate tickets.
+- Bus and train trips that Wego lists as flights are removed (`--ground` keeps them).
+- `--bags 1` adds the checked-bag fee per flight, and `--flex 3` finds the cheapest day within
+  3 days. Both use Kiwi.com for information only.
+- Split tickets through a hub (`split_tickets.py`), multi-city trips, and a fare watch.
+
+## Install
+
+Requires Python 3.10 or later (tested on 3.10, 3.11, 3.12, 3.13 and 3.14, on Windows 11 and
+Ubuntu 26.04).
+
+Use a virtual environment. Some Linux systems block `pip install` into the system Python, and
+some ship without `pip` or `venv`.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+With [uv](https://docs.astral.sh/uv/) instead:
+
+```bash
+uv venv .venv && uv pip install --python .venv -r requirements.txt
+```
+
+If `python3 -m venv` fails on Debian or Ubuntu, install the `python3-venv` package, or use uv.
+
+Do not upgrade `flights` past 0.9.0. See [Known limits](#known-limits).
+
+### Optional: `explore.py`
+
+`explore.py` needs `flights` 0.11, so it runs from its own environment:
+
+```bash
+uv venv --python 3.13 ~/.venvs/fli-0.11
+uv pip install --python ~/.venvs/fli-0.11 flights==0.11.1
+```
+
+The script finds `~/.venvs/fli-0.11` by itself. To use another path, set `FLI_NEW_PY` to that
+environment's Python. Without it, `explore.py` says so and `discover.py` does the same job, more
+slowly.
+
+### Optional: browser tools
+
+`hotel_verify.py` and `tripcom_value.py` read hotel pages in a real browser. They do not log in.
+`scripts/browser.py` finds a browser in this order:
+
+1. The address in `FTP_CDP_URL`, for example `9222`.
+2. [agent-browser](https://github.com/vercel-labs/agent-browser), if it is installed. The tool
+   opens its own session in a window that is off the screen.
+3. A browser that already listens on port 9222, 9223 or 9229. This can be a browser that you
+   started, with your own profile and logins. The tools open, use and close their own tabs in it.
+4. An installed Chrome, Chromium or Microsoft Edge. The tool starts it with its own profile in a
+   window that is off the screen. It does not use your normal profile. The tool keeps this
+   profile in the temp folder and leaves the browser open for the next run.
+
+To see which browser the tool will use:
+
+```bash
+python3 scripts/browser.py
+```
+
+Use a browser with a window. Do not use headless mode. In a test on 16 Dec 2026, Booking.com
+sent a page with no hotels to headless Chrome, and no error. The tool prints a warning when the
+browser is headless.
+
+Set `FTP_CDP_URL=off` to stop steps 3 and 4.
+
+**Warning: terms of use.** The terms of Booking.com and Agoda do not allow automated access,
+including AI assistants that use a browser, for commercial or personal use. The `robots.txt` file
+of Trip.com does not allow the search pages and the API that `tripcom_value.py` and
+`tripcom_flights.py` use. If you use these tools, the risk is yours. Use them only for your own
+trips, at a low rate. Do not run them from a scheduled job.
+
+`tripcom_value.py --photos` also needs [ffmpeg](https://ffmpeg.org/) on your `PATH`, or set
+`FFMPEG` to its full path.
+
+## Set your preferences
+
+Prices use your currency and your home market. Set them once:
+
+```bash
+python3 scripts/settings.py init                # short questionnaire
+python3 scripts/settings.py set currency EUR    # or set one value
+python3 scripts/settings.py show                # see each value and its origin
+```
+
+The settings file is `~/.config/free-travel-pricing/settings.json`. To use a different file,
+set `FTP_SETTINGS`.
+
+The tool uses the first value it finds in this order:
+
+1. a command-line flag, for example `--currency GBP`
+2. an environment variable, for example `FTP_CURRENCY=GBP`
+3. the settings file
+4. the built-in default (USD, US, 1 adult, economy, airline fares only)
+
+The questionnaire runs only in an interactive terminal. An AI agent or a scheduled job does not
+see a prompt. It uses the defaults and prints one notice line. To stop the notice, save a
+settings file or set `FTP_NO_SETUP=1`.
+
+| Key | Meaning |
+|---|---|
+| `currency` | ISO 4217 code for all prices |
+| `country` | Your own country (ISO 3166 alpha-2). It selects the market and booking sites. |
+| `home_airport` | Optional IATA code |
+| `adults`, `children`, `children_ages`, `rooms` | Your usual party |
+| `cabin` | economy, premium, business or first |
+| `direct_only` | `yes` (default): airline fares only. `no`: also travel agencies. |
+| `max_stops`, `no_self_transfer`, `checked_bags` | Flight preferences |
+| `min_review`, `min_stars`, `private_rooms` | Hotel preferences |
+| `sources.<name>` | Turn a source on or off, for example `set sources.wego no` |
+
+## Use
+
+```bash
+# The same hotel on Booking.com, Agoda and Trip.com (needs a browser)
+python3 scripts/hotel_verify.py "Lisbon, Portugal" 2027-04-14 2027-04-17 --adults 2 --private --min-score 8
+
+# Hotel photos, prices and review ratings in one image (no browser)
+python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --min-review 8 --hotelist
+
+# Hotels from Wego, Skiplagged and Trivago, whole-stay totals, 3 cheapest checked room by room
+python3 scripts/best_hotels.py Paris 2027-05-01 2027-05-04 --adults 2 --confirm 3
+
+# Review ratings with good and bad points (Hotelist)
+python3 scripts/hotelist.py search Lisbon --max-usd 150
+
+# Flights, airline fares only
+python3 scripts/best_fares.py JFK LHR 2027-03-10
+
+# Return trip, 2 adults and 1 child; add travel agencies
+python3 scripts/best_fares.py JFK LHR 2027-03-10 2027-03-17 --adults 2 --children 1 --agencies
+
+# Cheapest day within 3 days of the date; checked-bag fee per flight
+python3 scripts/best_fares.py JFK LHR 2027-03-10 --flex 3 --bags 1
+
+# Checked-bag allowance for each fare (Trip.com)
+python3 scripts/tripcom_flights.py LIS LHR 2027-04-17 --top 10
+
+# Flight and hotel total for a whole trip (Google Flights and Google Hotels)
+python3 scripts/trip_planner.py FRA Lisbon:LIS:2027-04-14:2027-04-17
+```
+
+Use `--help` on any script to see all options. Most scripts accept `--json` for machine-readable
+output.
+
+## What the flags mean
+
+| Flag | Meaning |
+|---|---|
+| `@booking`, `@agoda`, `@tripcom` | The site with the lowest price for this hotel. |
+| `↳ agoda EUR 150` | The same hotel on another site, with that site's price. |
+| `PRIV`, `DORM`, `?` | Private room, dorm bed, or room type not given by the site. |
+| `⚠fewRev` | Fewer than 20 reviews. |
+| `SELF-TRANSFER` | Separate tickets. A missed connection is not protected. You collect and re-check bags. |
+| `SELF-TRANSFER?` | Probably separate tickets (several airlines, not listed by Google). |
+| `FROM HHN` | The flight leaves from a different airport than the one you asked for. |
+| `(airline)` | The airline sells this fare on its own website. |
+| `(agency)` | Only with `--agencies`. A travel agency sells this fare. Changes and refunds go through the agency. Read recent reviews of the agency before you buy. |
+| `+tax` | Skiplagged hotel list price before tax. Use `--confirm` to get the price with tax. |
+| `✓` | Hotel rooms were checked live, with tax. |
+
+`scripts/sellers.json` lists airline websites. Any other seller counts as an agency and is hidden
+by default. If an airline's own site is hidden, add its domain to `airline_direct`.
+
+## Known limits
+
+- **Prices change quickly.** A price is correct only at the time of the search. Check the price
+  on the booking page before you pay.
+- **Hotel matching uses the property name.** Two sites can name the same hotel differently. Then
+  the tool shows two lines, and the `↳` comparison is missing for that hotel. A hotel on one
+  site only is not cross-checked, and the output says so.
+- **`hotel_compare.py` shows one photo for each hotel.** The hotel or the site selects the photo.
+  It is usually the best room, not the cheapest room. Use the photo to reject a hotel, not to
+  prove that a room is good. Hotelist allows 50 hotel lookups per day.
+- **The `--private` filter of `hotel_verify.py` uses the hotel name** when a site does not give a
+  room type. A hostel that does not use a word such as "hostel" in its name can stay in the list.
+- **Airline fares only means fewer results.** Kiwi.com and Skiplagged sell as agencies, so they
+  are not searched by default. Wego finds the airlines' own fares, including connections on
+  separate tickets, which get a `SELF-TRANSFER` warning.
+- **Google Flights has no public API.** The `fli` library reads an internal Google endpoint.
+  Google can change or block it at any time. When Google fails, the other sources still answer
+  and the output says so.
+- **`fli` is fixed at version 0.9.0.** Version 0.11 returns fewer results (for example 17 rows
+  instead of 166 on one long-haul route) and cannot do multi-city searches. Only `explore.py`
+  uses 0.11, from a separate environment (see [Install](#install)). The tool prints a warning
+  when another version is installed.
+- **Some `fli` airline names are out of date** (Lufthansa is listed as "Lufthansa Cargo"). The
+  tool corrects the ones it knows; airline codes are always correct.
+- **Wego prices one figure per person.** Totals with children are estimates. Google prices
+  children exactly.
+- **A full flight search takes about 40 seconds**, because Wego collects prices from many
+  sellers. Google alone takes a few seconds. Use `--no-wego` for a fast search.
+- **Wego allows about 10 new searches per minute and 500 per day** (per user or IP address).
+  Do not run one search per date or per airport in a loop.
+- **The airline list is small** (39 airline websites). The tool also matches a seller's domain to
+  the airline names in the same search. An airline site that is missed is hidden as an agency,
+  which is the safe direction. Contributions are welcome.
+- **Google Hotels has no public API.** `hotel_fares.py` and `trip_planner.py` read the Google
+  Hotels results page. Google can change or block it. Google Hotels does not apply the number of
+  adults: the prices are for its standard occupancy, and the output says so.
+- **`tripcom_value.py area` works best in Chinese cities.** It finds hotels near a metro
+  station. In a test on 16 Dec 2026 it returned 16 hotels for Wuhan and none for Lisbon.
+- **Terms of use.** Each source has its own terms. You are responsible for how you use this
+  tool. Keep the request rate low and do not resell the data. The browser tools have a
+  [separate warning](#optional-browser-tools).
+
+## Tests
+
+The tests run offline. They do not call any live source.
+
+```bash
+cd scripts
+python3 test_best_fares.py
+python3 test_settings_hotels.py
+python3 test_gflink.py
+python3 test_error_envelope.py
+python3 browser.py --selftest
+python3 hotel_compare.py --selftest
+python3 tripcom_value.py selftest
+python3 tripcom_flights.py selftest
+```
+
+## License
+
+MIT. See `LICENSE`.

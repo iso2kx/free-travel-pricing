@@ -1,0 +1,580 @@
+#!/usr/bin/env python
+"""Free live Google Flights pricing via the `fli` library (Google internal API).
+
+No API key, no account, no quota. MIT. Returns ~100+ itineraries per route
+including buried budget/long multi-stop routings that Google's
+curated top box leaves out.
+
+CLI:
+    # one-way
+    python flight_prices.py FRA LIS 2027-04-14 --top 8 --currency EUR
+    # round-trip (return date as 4th positional)
+    python flight_prices.py FRA LIS 2027-04-14 2027-04-21 --currency EUR
+    # multi-airport (comma-separated; e.g. all London airports)
+    python flight_prices.py JFK LHR,LGW,STN 2027-04-14
+    # flexible dates: scan +/- N days and show the cheapest day
+    python flight_prices.py FRA LIS 2027-04-14 --flex 3 --currency EUR
+    # cabin / passengers / stops / sort
+    python flight_prices.py FRA LIS 2027-04-14 --cabin business --adults 2 --children 1
+    python flight_prices.py FRA LIS 2027-04-14 --nonstop --sort duration
+    python flight_prices.py FRA LIS 2027-04-14 --detail   # times, layovers, co2, amenities
+    python flight_prices.py FRA LIS 2027-04-14 --json      # machine-readable
+
+Library:
+    from flight_prices import fares, fares_flex
+    rows = fares("LHR", "JFK", "2027-04-20", currency="EUR")
+    best_by_day = fares_flex("LHR", "JFK", "2027-04-20", flex=3, currency="EUR")
+"""
+import json
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+try:
+    from _common import (fix_path, cache_get, cache_set, normalize_currency, throttle,
+                         backoff, SearchBackendError, install_fli_error_detection, airline_name)
+except ImportError:
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _common import (fix_path, cache_get, cache_set, normalize_currency, throttle,
+                         backoff, SearchBackendError, install_fli_error_detection, airline_name)
+
+fix_path()
+
+from fli.models import (  # noqa: E402
+    FlightSearchFilters, FlightSegment, Airport, PassengerInfo,
+    SeatType, TripType, MaxStops, SortBy,
+    Airline, Alliance, BagsFilter, EmissionsFilter, LayoverRestrictions, TimeRestrictions,
+)
+from fli.search import SearchFlights  # noqa: E402
+
+# Make Google's HTTP-200 gRPC error envelope raise instead of decoding to an
+# empty result (see _common.install_fli_error_detection for the full rationale).
+install_fli_error_detection()
+
+
+_CABIN = {"economy": SeatType.ECONOMY, "premium": SeatType.PREMIUM_ECONOMY,
+          "business": SeatType.BUSINESS, "first": SeatType.FIRST}
+_SORT = {"cheapest": SortBy.CHEAPEST, "best": SortBy.BEST, "duration": SortBy.DURATION,
+         "departure": SortBy.DEPARTURE_TIME, "arrival": SortBy.ARRIVAL_TIME,
+         "emissions": SortBy.EMISSIONS}
+_STOPS = {None: MaxStops.ANY, "any": MaxStops.ANY, "nonstop": MaxStops.NON_STOP,
+          "1": MaxStops.ONE_STOP_OR_FEWER, "2": MaxStops.TWO_OR_FEWER_STOPS}
+
+
+def _hm(minutes):
+    if minutes is None:
+        return "?"
+    h, m = divmod(int(minutes), 60)
+    return f"{h}h{m:02d}m"
+
+
+def _airports(spec):
+    """'LHR' or 'LHR,LGW,STN' -> [[Airport.X,0], ...]; raises on unknown code."""
+    out = []
+    for code in str(spec).split(","):
+        code = code.strip().upper()
+        if not hasattr(Airport, code):
+            raise ValueError(f"Unknown airport code: {code}")
+        out.append([getattr(Airport, code), 0])
+    return out
+
+
+_ALLIANCE = {"oneworld": Alliance.ONEWORLD, "skyteam": Alliance.SKYTEAM,
+             "star": Alliance.STAR_ALLIANCE}
+
+
+def _codes(spec, enum, what):
+    out = []
+    for c in str(spec).split(","):
+        c = c.strip().upper()
+        if not c:
+            continue
+        name = c if hasattr(enum, c) else "_" + c  # fli prefixes digit-led codes ("_7C")
+        if not hasattr(enum, name):
+            raise ValueError(f"Unknown {what} code: {c}")
+        out.append(getattr(enum, name))
+    return out
+
+
+def build_filters(f):
+    """Server-side Google filters (fli FlightSearchFilters kwargs) + per-segment
+    TimeRestrictions from a plain dict. Keys (all optional):
+      carry_on (bool) · bags (int checked bags) -> Google adds bag fees INTO price
+      alliance 'oneworld,star' · airlines 'SQ,TR' · exclude_airlines 'MH'
+      less_emissions · exclude_basic_economy (bools)
+      max_layover_h / min_layover_h (float) · via 'BKK,KUL' (layover airports)
+      depart_after / depart_before / arrive_after / arrive_before (int hour 0-24)
+      price_cap (int, in the query currency)
+    """
+    if not f:
+        return {}, None
+    kw = {}
+    if f.get("carry_on") or f.get("bags"):
+        # fli 0.9.0 BUG: it emits [checked_bags, carry_on] but Google reads that slot as
+        # [carry_on, checked]. Verified 2026-11-05 LAS->LAX: fli bags=1 matched the page's
+        # confirmed "1 carry-on bag" prices on 5/5 flights (Frontier 24->59, UA 85->130,
+        # WN/DL unchanged). So we pass them SWAPPED. carry_on is a bool in fli, so checked
+        # bags cap at 1. Remove the swap once fli fixes the order (upstream PR punitarani/fli#271; re-run the LAS-LAX test).
+        if int(f.get("bags") or 0) > 1:
+            raise ValueError("checked bags > 1 not supported (fli bool slot); use 1")
+        kw["bags"] = BagsFilter(checked_bags=1 if f.get("carry_on") else 0,
+                                carry_on=bool(f.get("bags")))
+    if f.get("alliance"):
+        kw["alliances"] = [_ALLIANCE[a.strip().lower()] for a in f["alliance"].split(",")]
+    if f.get("airlines"):
+        kw["airlines"] = _codes(f["airlines"], Airline, "airline")
+    if f.get("exclude_airlines"):
+        kw["airlines_exclude"] = _codes(f["exclude_airlines"], Airline, "airline")
+    if f.get("less_emissions"):
+        kw["emissions"] = EmissionsFilter.LESS
+    if f.get("exclude_basic_economy"):
+        kw["exclude_basic_economy"] = True
+    if f.get("max_layover_h") or f.get("min_layover_h") or f.get("via"):
+        kw["layover_restrictions"] = LayoverRestrictions(
+            airports=_codes(f["via"], Airport, "airport") if f.get("via") else None,
+            min_duration=int(f["min_layover_h"] * 60) if f.get("min_layover_h") else None,
+            max_duration=int(f["max_layover_h"] * 60) if f.get("max_layover_h") else None)
+    if f.get("price_cap"):
+        from fli.models import PriceLimit
+        kw["price_limit"] = PriceLimit(max_price=int(f["price_cap"]))
+    tr = None
+    if any(f.get(k) is not None for k in ("depart_after", "depart_before",
+                                          "arrive_after", "arrive_before")):
+        tr = TimeRestrictions(earliest_departure=f.get("depart_after"),
+                              latest_departure=f.get("depart_before"),
+                              earliest_arrival=f.get("arrive_after"),
+                              latest_arrival=f.get("arrive_before"))
+    return kw, tr
+
+
+def _gflights_url(dep, arr, date, ret=None):
+    if ret:
+        q = f"Flights from {dep} to {arr} on {date} returning {ret}"
+    else:
+        q = f"Flights from {dep} to {arr} on {date} oneway"
+    return "https://www.google.com/travel/flights?q=" + urllib.parse.quote(q)
+
+
+def _leg_summary(fr):
+    """Compact dict for one FlightResult (a single direction)."""
+    legs = fr.legs or []
+    airlines = "/".join(sorted({airline_name(l.airline) for l in legs})) if legs else "?"
+    depart = arrive = ""
+    plus_days = 0
+    if legs:
+        d0 = legs[0].departure_datetime
+        d1 = legs[-1].arrival_datetime
+        depart = d0.strftime("%H:%M")
+        arrive = d1.strftime("%H:%M")
+        plus_days = (d1.date() - d0.date()).days
+    lays = []
+    for L in (getattr(fr, "layovers", None) or []):
+        lays.append({"airport": L.airport.name if hasattr(L.airport, "name") else str(L.airport),
+                     "city": getattr(L, "city", ""), "min": L.duration,
+                     "overnight": bool(getattr(L, "overnight", False)),
+                     "change": bool(getattr(L, "change_of_airport", False))})
+    main = max(legs, key=lambda l: l.duration) if legs else None
+    wifi = legroom = aircraft = None
+    if main:
+        aircraft = getattr(main, "aircraft", None)
+        legroom = getattr(main, "legroom_short", None) or getattr(main, "legroom", None)
+        am = getattr(main, "amenities", None)
+        if am is not None:
+            wifi = getattr(am, "wifi", None)
+    co2 = getattr(fr, "co2_emissions_g", None)
+    return {
+        "stops": fr.stops, "dur_min": fr.duration, "airlines": airlines,
+        "depart": depart, "arrive": arrive, "plus_days": plus_days,
+        "overnight": bool(legs and any(getattr(l, "overnight", False) for l in legs)),
+        "self_transfer": bool(getattr(fr, "self_transfer", False)),
+        "mixed_cabin": bool(getattr(fr, "mixed_cabin", False)),
+        "layovers": lays,
+        "co2_kg": round(co2 / 1000) if co2 else None,
+        "co2_tag": getattr(fr, "emissions_tag", None),
+        "legroom": legroom, "wifi": wifi, "aircraft": aircraft,
+        "flight_numbers": [f"{l.airline.name.lstrip('_')}{l.flight_number}" for l in legs],
+        "arrival_code": legs[-1].arrival_airport.name if legs else None,
+        "departure_code": legs[0].departure_airport.name if legs else None,
+        # airport-LOCAL naive datetimes (needed to prove split-ticket connections)
+        "dep_iso": legs[0].departure_datetime.isoformat() if legs else None,
+        "arr_iso": legs[-1].arrival_datetime.isoformat() if legs else None,
+        # (origin, local dep date, dest) per physical flight: feeds gflink per-flight links
+        "leg_route": [(l.departure_airport.name.lstrip("_"), l.departure_datetime.date().isoformat(),
+                       l.arrival_airport.name.lstrip("_")) for l in legs],
+    }
+
+
+def _flight_url(row, currency, ret_row=None, adults=1, children=0, cabin="economy"):
+    """Google booking page for THIS itinerary (seller list), or None. Never raises."""
+    try:
+        from gflink import booking_url, legs_from_row
+        out = legs_from_row(row)
+        back = legs_from_row(ret_row) if ret_row else None
+        if not out or (ret_row and not back):
+            return None
+        return booking_url(out, back, currency=currency, adults=adults, children=children, cabin=cabin)
+    except Exception:
+        return None
+
+
+def fares(dep, arr, date, *, ret=None, currency=None, max_hours=None,
+          cabin="economy", adults=1, children=0, stops=None, sort="cheapest",
+          retries=4, cache_ttl=3600, page_fallback=True, filters=None):
+    """Cheapest-first list of itinerary dicts.
+
+    ret=None -> one-way; ret='YYYY-MM-DD' -> round-trip (each row gets 'outbound'
+    + 'return' sub-dicts and the round-trip TOTAL as 'price'). dep/arr may be
+    comma-separated for multi-airport. Results cached on disk for cache_ttl s.
+
+    page_fallback: one-way only. When every RPC retry hits the gRPC fault
+    envelope, read Google's public results page instead (gf_page.py). Rows then
+    carry source='page' (fewer rows - page shows ~10-140 vs RPC ~100+).
+    """
+    currency = normalize_currency(currency)
+    key = ("flights3", dep, arr, date, ret, currency, max_hours, cabin, adults,
+           children, stops, sort, tuple(sorted((filters or {}).items())))
+    fkw, time_r = build_filters(filters)
+    if fkw or time_r:
+        page_fallback = False  # the page transport cannot prove these filters
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return hit
+
+    dep_apts, arr_apts = _airports(dep), _airports(arr)
+    segs = [FlightSegment(departure_airport=dep_apts, arrival_airport=arr_apts, travel_date=date,
+                          time_restrictions=time_r)]
+    trip = TripType.ONE_WAY
+    if ret:
+        segs.append(FlightSegment(departure_airport=arr_apts, arrival_airport=dep_apts, travel_date=ret))
+        trip = TripType.ROUND_TRIP
+    flt = FlightSearchFilters(
+        trip_type=trip, passenger_info=PassengerInfo(adults=adults, children=children),
+        flight_segments=segs, stops=_STOPS.get(stops, MaxStops.ANY),
+        seat_type=_CABIN.get(cabin, SeatType.ECONOMY),
+        sort_by=_SORT.get(sort, SortBy.CHEAPEST), show_all_results=True, **fkw,
+    )
+    res = None
+    backend_err = None  # last HTTP-200 gRPC envelope, if any
+    if page_fallback and not ret and children == 0 and _rpc_tripped():
+        # Circuit breaker: the RPC faulted within the last _TRIP_S seconds. Incidents
+        # hit every route at once, so skip the ~30 s retry/backoff and go to the page.
+        retries = 1
+    for attempt in range(retries):
+        throttle()  # process-wide pacing so batch loops don't trip the limiter
+        try:
+            res = SearchFlights().search(flt, currency=currency)
+            if res:
+                backend_err = None
+                break
+        except SearchBackendError as e:
+            # Google faulted behind HTTP 200. This is NOT an empty route.
+            backend_err = e
+            _RPC_FAULT_AT[0] = time.time()
+            if not e.retryable:
+                break  # request error — retrying will fail identically
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            backoff(attempt)  # jittered exponential so concurrent workers desync
+    source = "rpc"
+    if not res and backend_err is not None and page_fallback and not ret             and children == 0:
+        # RPC is in a gRPC-13 incident. The public results page is a separate
+        # Google surface that kept serving during the 2026-11-05 incident.
+        res = _page_fallback(dep, arr, date, currency=currency, adults=adults,
+                             cabin=cabin, stops=stops)
+        if res:
+            source = "page"
+            backend_err = None
+    if not res:
+        if backend_err is not None:
+            # Never let a backend fault masquerade as "no flights on this route".
+            raise backend_err
+        return []
+
+    book = _gflights_url(dep, arr, date, ret)
+    rows = []
+    for item in res:
+        if ret:
+            # round-trip: tuple (outbound, return); total price on each leg
+            lrs = list(item)
+            prices = [lr.price for lr in lrs if lr.price is not None]
+            if not prices:
+                continue
+            total = prices[0]
+            ob, rb = _leg_summary(lrs[0]), _leg_summary(lrs[1]) if len(lrs) > 1 else None
+            dur = lrs[0].duration + (lrs[1].duration if len(lrs) > 1 else 0)
+            if max_hours is not None and dur > max_hours * 60:
+                continue
+            rows.append({"price": total, "outbound": ob, "return": rb,
+                         "dur_min": dur, "book_url": book,
+                         "flight_url": _flight_url(ob, currency, rb, adults, children, cabin)})
+        else:
+            r = item
+            if r.price is None:
+                continue
+            if max_hours is not None and r.duration > max_hours * 60:
+                continue
+            row = {"price": r.price, **_leg_summary(r), "book_url": book, "source": source}
+            row["flight_url"] = _flight_url(row, currency, None, adults, children, cabin)
+            rows.append(row)
+    if source == "page" and stops is not None:
+        # The page URL carries no reliable stop filter (verified): filter locally.
+        cap = _STOP_CAP.get(stops)
+        if cap is not None:
+            rows = [x for x in rows if x["stops"] <= cap]
+    rows.sort(key=lambda x: x["price"])
+    if (filters or {}).get("bags") and not ret:
+        # Google only honours checked bags where it has fee data (LAS-LAX yes; many routes
+        # in Asia no: its Bags dialog shows carry-on only). Ignored = same prices as no-bag.
+        nf = {k: v for k, v in filters.items() if k != "bags"}
+        base = fares(dep, arr, date, currency=currency, max_hours=max_hours, cabin=cabin,
+                     adults=adults, children=children, stops=stops, sort=sort,
+                     cache_ttl=cache_ttl, filters=nf or None)
+        if [x["price"] for x in base[:15]] == [x["price"] for x in rows[:15]]:
+            for x in rows:
+                x["bags_ignored"] = True
+    cache_set(key, rows)
+    return rows
+
+
+_STOP_CAP = {"nonstop": 0, "1": 1, "2": 2}
+_RPC_FAULT_AT = [0.0]
+_TRIP_S = 600  # observed incidents last ~30 min; re-probe the RPC every 10 min
+
+
+def _rpc_tripped():
+    return time.time() - _RPC_FAULT_AT[0] < _TRIP_S
+
+
+def _page_fallback(dep, arr, date, **kw):
+    try:
+        from gf_page import read_page
+    except Exception:
+        return None
+    try:
+        page = read_page(dep, arr, date, **kw)
+    except Exception:
+        return None
+    return page["flights"] or None
+
+
+def fares_flex(dep, arr, date, *, flex=3, **kw):
+    """Scan date +/- `flex` days; return [(date, cheapest_price, cheapest_row), ...]
+    sorted by price. For round-trip, shifts BOTH dates together (keeps trip length)."""
+    base = datetime.strptime(date, "%Y-%m-%d")
+    ret = kw.get("ret")
+    ret_base = datetime.strptime(ret, "%Y-%m-%d") if ret else None
+    out = []
+    for off in range(-flex, flex + 1):
+        d = (base + timedelta(days=off)).strftime("%Y-%m-%d")
+        kw2 = dict(kw)
+        if ret_base:
+            kw2["ret"] = (ret_base + timedelta(days=off)).strftime("%Y-%m-%d")
+        rows = fares(dep, arr, d, **kw2)
+        if rows:
+            out.append((d, rows[0]["price"], rows[0]))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def _print_oneway(rows, dep, arr, date, currency, top, detail):
+    print(f"{dep}->{arr} {date}  ({len(rows)} itineraries, {currency})")
+    if not detail:
+        print(f"{'#':>2} {'PRICE':>9} {'STOP':>4} {'DURATION':>8} {'DEP':>5} {'ARR':>7}  AIRLINE")
+        for i, r in enumerate(rows[:top], 1):
+            arrs = r["arrive"] + (f"+{r['plus_days']}" if r["plus_days"] else "")
+            print(f"{i:>2} {currency+' '+str(int(r['price'])):>9} {r['stops']:>4} "
+                  f"{_hm(r['dur_min']):>8} {r['depart']:>5} {arrs:>7}  {r['airlines']}")
+        return
+    for i, r in enumerate(rows[:top], 1):
+        _print_detail_block(i, r, currency)
+    print(f"\nbook: {rows[0].get('flight_url') or rows[0]['book_url']}")
+
+
+def _print_detail_block(i, r, currency, direction=None):
+    arr = r["arrive"] + (f" (+{r['plus_days']}d)" if r["plus_days"] else "")
+    head = f"{i}." if direction is None else f"   {direction}:"
+    label = "" if direction else f"  ·  {r['airlines']}  ·  {r['stops']} stop{'s' if r['stops']!=1 else ''}  ·  {_hm(r['dur_min'])}"
+    if direction:
+        print(f"   {direction}: {r['airlines']} · {r['stops']}stop · {_hm(r['dur_min'])} · "
+              f"{r['depart']} → {arr}  [{' '.join(r['flight_numbers'])}]")
+    else:
+        print(f"\n{i}. {currency} {int(r['price'])}{label}")
+        print(f"   {r['depart']} → {arr}   [{' '.join(r['flight_numbers'])}]")
+    if r["layovers"]:
+        segs = []
+        for L in r["layovers"]:
+            tag = L["city"] or L["airport"]
+            extra = []
+            if L["overnight"]: extra.append("overnight")
+            if L["change"]:    extra.append("CHANGE airport")
+            segs.append(f"{tag} {_hm(L['min'])}" + (f" ⚠️{','.join(extra)}" if extra else ""))
+        print(f"      layover: {' · '.join(segs)}")
+    flags = []
+    if r["self_transfer"]: flags.append("⚠️ SELF-TRANSFER (separate tickets)")
+    if r["overnight"]:     flags.append("overnight")
+    if flags: print(f"      {' · '.join(flags)}")
+    extras = []
+    if r["aircraft"]: extras.append(r["aircraft"])
+    if r["legroom"]:  extras.append(f"legroom {r['legroom']}")
+    if r["wifi"] is not None: extras.append("wifi" if r["wifi"] else "no wifi")
+    if r["co2_kg"]:   extras.append(f"{r['co2_kg']}kg CO₂" + (f" ({r['co2_tag']})" if r["co2_tag"] else ""))
+    if extras: print(f"      {' · '.join(extras)}")
+
+
+def _main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(description="Free live Google Flights fares via fli.")
+    ap.add_argument("dep"); ap.add_argument("arr"); ap.add_argument("date")
+    ap.add_argument("ret", nargs="?", default=None, help="return date YYYY-MM-DD (round-trip)")
+    ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--currency", default=None, help="default: your settings (settings.py)")
+    ap.add_argument("--max-hours", type=int, default=None)
+    ap.add_argument("--flex", type=int, default=None, help="scan +/- N days, show cheapest day")
+    ap.add_argument("--cabin", default=None, choices=list(_CABIN), help="default: your settings")
+    ap.add_argument("--adults", type=int, default=None, help="default: your settings")
+    ap.add_argument("--children", type=int, default=None, help="default: your settings")
+    ap.add_argument("--nonstop", action="store_true")
+    ap.add_argument("--sort", default="cheapest", choices=list(_SORT))
+    ap.add_argument("--detail", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--insight", action="store_true",
+                    help="add Google's low/typical/high price level (+1 page GET)")
+    ap.add_argument("--history", action="store_true", help="with --insight: price history line")
+    g = ap.add_argument_group("Google-side filters (fli native)")
+    g.add_argument("--carry-on", action="store_true", help="price includes 1 carry-on (fees added)")
+    g.add_argument("--bags", type=int, default=0, help="checked bags; Google adds fees to price")
+    g.add_argument("--alliance", default=None, help="oneworld,skyteam,star")
+    g.add_argument("--airlines", default=None, help="only these IATA codes, e.g. SQ,TR")
+    g.add_argument("--exclude-airlines", default=None)
+    g.add_argument("--via", default=None, help="layover airport(s) only, e.g. BKK,KUL")
+    g.add_argument("--max-layover", type=float, default=None, help="hours")
+    g.add_argument("--min-layover", type=float, default=None, help="hours")
+    g.add_argument("--depart-after", type=int, default=None, help="hour 0-23")
+    g.add_argument("--depart-before", type=int, default=None, help="hour 1-24")
+    g.add_argument("--arrive-after", type=int, default=None)
+    g.add_argument("--arrive-before", type=int, default=None)
+    g.add_argument("--less-emissions", action="store_true")
+    g.add_argument("--exclude-basic-economy", action="store_true")
+    g.add_argument("--price-cap", type=int, default=None)
+    a = __import__("settings").fill_party(ap.parse_args(argv))
+    cur = normalize_currency(a.currency)
+    stops = "nonstop" if a.nonstop else None
+    common = dict(ret=a.ret, currency=cur, max_hours=a.max_hours, cabin=a.cabin,
+                  adults=a.adults, children=a.children, stops=stops, sort=a.sort,
+                  cache_ttl=0 if a.no_cache else 3600)
+    flt = {k: v for k, v in {
+        "carry_on": a.carry_on, "bags": a.bags, "alliance": a.alliance, "airlines": a.airlines,
+        "exclude_airlines": a.exclude_airlines, "via": a.via, "max_layover_h": a.max_layover,
+        "min_layover_h": a.min_layover, "depart_after": a.depart_after,
+        "depart_before": a.depart_before, "arrive_after": a.arrive_after,
+        "arrive_before": a.arrive_before, "less_emissions": a.less_emissions,
+        "exclude_basic_economy": a.exclude_basic_economy, "price_cap": a.price_cap,
+    }.items() if v is not None and v is not False and not (k == "bags" and v == 0)}
+    if flt:
+        common["filters"] = flt
+
+    try:
+        return _run(a, cur, common)
+    except SearchBackendError as e:
+        # Clean message, not a traceback — and never the words "no fares",
+        # which would imply the route is empty when we simply don't know.
+        print("BACKEND FAULT: %s" % e)
+        print("This is a transient Google-side error, NOT an empty route.")
+        if not a.flex and not a.json:
+            _fallback_print(a, cur)
+        else:
+            print("Wait a few minutes and retry.")
+        return 2
+
+
+def _fallback_print(a, cur):
+    """Google is down: answer from Skiplagged + Wego instead, clearly labelled."""
+    print("Falling back to Wego (airline-direct fares, labelled; ~30 s)...")
+    try:
+        from best_fares import best_fares
+        from sellers import badge
+        r = best_fares(a.dep, a.arr, a.date, a.ret, currency=cur, wego=True, max_hours=a.max_hours,
+                       adults=a.adults, children=a.children, cabin=a.cabin,
+                       max_stops=0 if a.nonstop else None)
+    except Exception as e:
+        print(f"Fallback failed too ({type(e).__name__}). Wait a few minutes and retry."); return
+    rows = [m for m in r["rows"] if not (a.nonstop and (m["stops"] or 0) > 0)]
+    if not rows:
+        print("Fallback sources returned nothing either. Wait a few minutes and retry."); return
+    print(f"{'#':>2} {'PRICE':>7} {'FROM':10} FLIGHTS            STOP  NOTE")
+    for i, m in enumerate(rows[:a.top], 1):
+        note = "SELF-TRANSFER" if m["self_transfer"] else ("SELF-TRANSFER?" if m["maybe_self_transfer"] else "")
+        if m["best_source"] == "wego":
+            note = (note + " " + badge(m["wego_seller"])).strip()
+        print(f"{i:>2} {m['best']:>7.0f} {m['best_source']:10} {' '.join(m['key']):18} "
+              f"{m['stops'] if m['stops'] is not None else '?':>4}  {note}")
+    print("NOT Google prices. Re-check on Google once it recovers before quoting as the floor.")
+
+
+def _run(a, cur, common):
+    if a.flex:
+        scan = fares_flex(a.dep, a.arr, a.date, flex=a.flex, **common)
+        if not scan:
+            print("No fares (thin route or rate-limited; retry)."); return 1
+        if a.json:
+            print(json.dumps({"route": f"{a.dep}->{a.arr}", "flex": a.flex,
+                              "by_price": [{"date": d, "price": p} for d, p, _ in scan]},
+                             ensure_ascii=False)); return 0
+        print(f"{a.dep}->{a.arr} flex ±{a.flex}d around {a.date}  ({cur}, cheapest day first)")
+        for d, p, r in scan:
+            star = "  ⭐cheapest" if (d, p, r) == scan[0] else ""
+            print(f"  {d}  {cur} {int(p):>6}  ({_hm(r['dur_min'])}, {r.get('airlines','')}){star}")
+        return 0
+
+    rows = fares(a.dep, a.arr, a.date, **common)
+    if not rows:
+        print("No fares (thin route or rate-limited; retry)."); return 1
+    ins = None
+    if a.insight:
+        try:
+            from gf_page import price_insight, insight_line, history_line
+            ins = price_insight(a.dep, a.arr, a.date, a.ret, currency=cur, adults=a.adults,
+                                cabin=a.cabin, cache_ttl=0 if a.no_cache else 3600)
+        except Exception as e:  # never let the insight sink the fares
+            ins = {"error": f"{type(e).__name__}: {e}"[:120]}
+
+    if a.json:
+        out = {"route": f"{a.dep}->{a.arr}", "date": a.date, "ret": a.ret,
+               "currency": cur, "count": len(rows), "itineraries": rows[:a.top]}
+        if a.insight:
+            out["price_insight"] = ins
+        print(json.dumps(out, ensure_ascii=False)); return 0
+
+    if rows[0].get("bags_ignored"):
+        print("⚠️ BAGS IGNORED: Google has no checked-bag data on this route - prices EXCLUDE the bag. "
+              f"Bag fee per flight: python3 scripts/kiwi.py {a.dep} {a.arr} {a.date} --bags 1 --currency {cur}")
+    if rows[0].get("source") == "page":
+        print("ℹ️ RPC in a Google fault window - rows read from the public results page "
+              "(fewer itineraries than usual). For a fuller list now: "
+              f"python3 scripts/best_fares.py {a.dep} {a.arr} {a.date} --currency {cur}")
+    if a.insight:
+        print(insight_line(ins))
+        if a.history and ins and "error" not in ins:
+            print(history_line(ins))
+
+    if a.ret:
+        print(f"{a.dep}<->{a.arr}  out {a.date} / back {a.ret}  ({len(rows)} round-trips, {cur})")
+        for i, r in enumerate(rows[:a.top], 1):
+            print(f"\n{i}. {cur} {int(r['price'])} TOTAL (round-trip)")
+            _print_detail_block(i, r["outbound"], cur, direction="out ")
+            if r["return"]:
+                _print_detail_block(i, r["return"], cur, direction="back")
+        print(f"\nbook: {rows[0].get('flight_url') or rows[0]['book_url']}")
+        return 0
+
+    _print_oneway(rows, a.dep, a.arr, a.date, cur, a.top, a.detail)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))

@@ -1,0 +1,88 @@
+"""Tiny client for keyless public MCP servers over Streamable HTTP (Wego, Kiwi).
+
+Stdlib only. One McpClient per server; it does initialize once, keeps the
+Mcp-Session-Id if the server issues one, and paces calls (min_gap seconds).
+Skiplagged has its own client in skiplagged.py (stateless server, older code).
+"""
+import json
+import time
+import urllib.error
+import urllib.request
+
+PROTO = "2025-03-26"
+UA = "free-travel-pricing/1.6.0"
+
+
+class McpError(RuntimeError):
+    """The server refused the call (HTTP error, JSON-RPC error or isError)."""
+
+
+class McpClient:
+    def __init__(self, url, *, min_gap=1.0, timeout=90):
+        self.url, self.min_gap, self.timeout = url, min_gap, timeout
+        self.sid, self._last, self._id, self._ready = None, 0.0, 0, False
+
+    def _post(self, payload, timeout=None):
+        gap = time.time() - self._last
+        if gap < self.min_gap:
+            time.sleep(self.min_gap - gap)
+        h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+             "MCP-Protocol-Version": PROTO, "User-Agent": UA}
+        if self.sid:
+            h["Mcp-Session-Id"] = self.sid
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                body = r.read().decode("utf-8", "replace")
+                self.sid = r.headers.get("Mcp-Session-Id") or self.sid
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise McpError(f"{self.url} HTTP 429 rate limit (wait; do not loop)")
+            raise McpError(f"{self.url} HTTP {e.code}")
+        finally:
+            self._last = time.time()
+        for line in body.splitlines():
+            if line.startswith("data:"):
+                return json.loads(line[5:])
+        return json.loads(body) if body.strip() else {}
+
+    def _init(self):
+        if self._ready:
+            return
+        self._post({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": PROTO, "capabilities": {},
+            "clientInfo": {"name": "free-travel-pricing", "version": "1.6.0"}}})
+        if self.sid:
+            try:
+                self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            except (McpError, ValueError):
+                pass
+        self._ready = True
+
+    def call(self, tool, args, timeout=None):
+        """Return the tool's structured result (dict). Raises McpError."""
+        self._init()
+        self._id += 1
+        msg = self._post({"jsonrpc": "2.0", "id": self._id, "method": "tools/call",
+                          "params": {"name": tool, "arguments": args}}, timeout)
+        if "error" in msg:
+            raise McpError(f"{tool}: {str(msg['error'])[:300]}")
+        res = msg.get("result") or {}
+        if res.get("isError"):
+            raise McpError(f"{tool}: {str(res.get('content'))[:300]}")
+        sc = res.get("structuredContent")
+        if sc is not None:
+            return sc
+        for c in res.get("content") or []:
+            try:
+                return json.loads(c.get("text", ""))
+            except ValueError:
+                continue
+        raise McpError(f"{tool}: no structured result (shape changed?)")
+
+
+def flight_key(code):
+    """'TR 0608' / 'tr608' -> 'TR608' so the same flight matches across sources."""
+    import re
+    m = re.match(r"\s*([A-Z0-9]{2})\s*0*(\d+)", str(code).upper())
+    return f"{m.group(1)}{m.group(2)}" if m else str(code).upper().strip()

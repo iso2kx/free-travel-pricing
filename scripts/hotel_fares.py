@@ -1,0 +1,611 @@
+#!/usr/bin/env python
+"""hotel_fares.py — free Google Hotels pricing with REAL date-dependent rates.
+
+Usage:
+  python hotel_fares.py LOCATION CHECKIN CHECKOUT [ADULTS] [LIMIT] [CURRENCY]
+  python hotel_fares.py Lisbon 2027-04-14 2027-04-17 1 8 EUR
+
+Prints cheapest-first hotels with TOTAL and per-night price for the EXACT dates.
+
+============================================================================
+THE DATE FIX (Jul 2026) — why this file builds its own `ts=` param
+============================================================================
+The upstream `fast-hotels` library sends a legacy `ths=` parameter that encodes
+dates as ISO strings (`2027-04-14`). Google's current Hotels endpoint IGNORES
+that for pricing and silently returns a generic "tonight, 1 night" rate — so
+every date returned identical prices and sold-out/over-anchor weeks looked cheap.
+
+Reverse-engineered the live site (captured a real dated search): Google now uses
+a `ts=` parameter whose dates are STRUCTURED integers, not strings:
+    location { city: "Lisbon" }               # field 3>1>1>2>7
+    check_in  { year:2027, month:4, day:14 }  # field 3>2>2>1  {1,2,3}
+    check_out { year:2027, month:4, day:17 }  # field 3>2>2>2  {1,2,3}
+    nights: 3                                  # field 3>2>2>3
+    currency { "EUR" }                         # field 5>1>7
+We rebuild that protobuf by hand below (verified byte-identical to Google's own
+`ts=`), and it returns TRUE date-dependent prices. The geo place_id is optional
+— city name alone works.
+
+NOTE: This is still a "from / cheapest advertised" rate and does NOT guarantee a
+bookable room. For availability + room TYPE (dorm vs private), use hotel_verify.py
+(live Booking.com). hotel_fares.py is the fast dated-ballpark; verify before quoting.
+
+MERCHANT ATTRIBUTION (--merchants, added Aug 2026)
+============================================================================
+Google Hotels is an AGGREGATOR: the list card shows one anonymous "from" price
+with NO indication of which booking site is quoting it. That gap caused a real
+error — a scan once quoted USD 6-7/nt floors that were dismissed as "Google
+fiction" because nobody could see the source. With --merchants we can now
+see they were real prices from budget OTAs, just not the tier being compared.
+
+Pass --merchants to resolve the per-site breakdown (Trip.com / Agoda /
+Booking.com / Expedia / the hotel's own site). Costs ONE extra HTTP request per
+hotel returned, so keep LIMIT small when using it. Without the flag, behaviour
+and output are byte-identical to before.
+
+    python hotel_fares.py Lisbon 2027-04-14 2027-04-17 1 4 EUR --merchants
+
+MODES & FLAGS
+============================================================================
+  --merchants        resolve which OTA quotes each price (parallel, retried)
+  --workers=N        merchant fetch concurrency (default 6; ~2x faster than 1)
+  --flex[=N]         scan check-in +/-N days, same trip length, cheapest first
+  --cities=A,B,C     price several cities in one process (shares page cache)
+  --save[=path]      append timestamped JSONL snapshot for drift tracking
+  --json             machine-readable output
+  --links            print entity URLs
+  --no-cache         bypass the on-disk cache
+
+The page fetch is our own fetch() (TLS certificates verified, your market via gl=).
+
+ADULTS IS NOT APPLIED (investigated Aug 2026)
+============================================================================
+`adults` is accepted for CLI compatibility but does NOT reach the request.
+Google's `ts=` protobuf was probed for an occupancy field: fields 4/5/7/8/9 were
+tested both as nested messages and bare scalars against one city. Only
+`scalar field=5` appeared to shift prices — but a CONTROL run (same 1-adult
+query twice) showed the exact same hotel flipping
+160 -> 105 on its own. That is Google's natural result jitter, not occupancy.
+No encoding reliably changed prices, so nothing is sent.
+
+The CLI now prints a loud warning when adults>1, and --json reports
+"adults_applied": false. For genuine multi-occupancy pricing use
+hotel_verify.py (live Booking.com), which takes real occupancy params.
+"""
+import sys, os, re, time, base64
+from datetime import date, datetime, timezone
+
+
+# ---- ts= protobuf builder (Google Hotels current schema) --------------------
+def _varint(n):
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            break
+    return out
+
+def _tag(field, wt): return _varint((field << 3) | wt)
+def _ld(field, payload): return _tag(field, 2) + _varint(len(payload)) + payload
+def _vint(field, n): return _tag(field, 0) + _varint(n)
+def _ymd(field, y, m, d): return _ld(field, _vint(1, y) + _vint(2, m) + _vint(3, d))
+
+def build_ts(location, checkin, checkout, currency="USD", place_id=""):
+    """Build Google Hotels `ts=` param with structured-int dates. Byte-verified
+    against a real captured search; place_id optional (city name suffices).
+
+    NO OCCUPANCY FIELD — see the ADULTS note in the module docstring. Attempts to
+    encode adults into this protobuf were tested and did not move prices.
+    """
+    y1, m1, d1 = map(int, checkin.split("-"))
+    y2, m2, d2 = map(int, checkout.split("-"))
+    nights = max(1, (date(y2, m2, d2) - date(y1, m1, d1)).days)
+    f2 = _ld(1, _vint(1, 3)) + _ld(1, _vint(1, 3)) + _vint(2, 0)
+    loc_fields = (_ld(6, place_id.encode()) if place_id else b"") + _ld(7, location.encode())
+    loc = _ld(2, loc_fields) + _ld(3, b"")
+    dates = _ld(2, _ld(2, _ymd(1, y1, m1, d1) + _ymd(2, y2, m2, d2) + _vint(3, nights)) + _ld(6, _vint(1, 1)))
+    f3 = _ld(1, loc) + dates
+    f5 = _ld(1, _ld(7, currency.encode()) + _ld(12, _vint(1, 1))) + _ld(3, b"")
+    msg = _vint(1, 1) + _ld(2, f2) + _ld(3, f3) + _ld(5, f5)
+    return base64.urlsafe_b64encode(msg).decode().rstrip("=")
+
+
+# ---- fetch + parse ----------------------------------------------------------
+JUNK = ("copyright", "spdx-license", "closure library", "license-identifier")
+
+# primp impersonation target: must be a value primp actually ships. "chrome" = primp's
+# newest Chrome (a pinned version like "chrome_131" silently fell back to 'random' in primp 1.3).
+_IMPERSONATE = "chrome"
+
+# ONE currency-aware price regex, shared by the card parser AND the merchant
+# scraper. These were previously two divergent copies and the card one lacked
+# CNY — so a Google response rendered in CNY parsed ZERO prices and every card
+# was silently skipped. Never fork this again.
+_CUR_RE = (r"(?:[€£$¥₹₩฿₫₱₪₺]|(?:USD|EUR|GBP|SGD|CHF|SEK|NOK|DKK|AUD|CAD|JPY|INR|CNY|"
+           r"KRW|THB|MYR|IDR|VND|PHP|TWD|HKD|NZD|ZAR|AED|RM|Rp)\s?)\s*([0-9][0-9,.]*)")
+
+# Absolute price floors are currency-blind: a legitimate USD 7/nt budget room on
+# a 1-night query totals 9 and used to be dropped by a flat `price < 10`. These
+# are per-NIGHT floors, and only junk below them is discarded.
+_MIN_PER_NIGHT = {
+    "JPY": 500, "KRW": 5000, "IDR": 30000, "VND": 50000, "INR": 150,
+    "THB": 100, "PHP": 100, "TWD": 60, "CNY": 15, "ZAR": 40, "HKD": 15,
+}
+_MIN_PER_NIGHT_DEFAULT = 2  # USD/EUR/GBP/SGD/AUD/CAD/CHF... tier
+
+
+
+def fetch_offers(entity_href, client=None, timeout=20, retries=1, _page_cache=None):
+    """Return {"status": ..., "offers": [{merchant, price}]} for one hotel's
+    Google Hotels entity page.
+
+    WHY: the results-list card shows only a single anonymous "from" price with no
+    indication of WHICH booking site is quoting it. The per-merchant breakdown
+    (Trip.com / Agoda / Booking.com / the hotel's own site ...) lives one fetch
+    deeper, on the entity page.
+
+    TWO EXTRACTION PATHS (Aug 2026) — a single selector is NOT enough:
+      A. STABLE: <button aria-label="Visit site for <Merchant>">. Human-readable,
+         survives Google's CSS churn. The price is NOT on this node — walk up to
+         ~6 ancestors until a currency match appears (empirically 2 levels).
+      B. LEGACY: <div data-id="j2tiVc_<Merchant>">. `j2tiVc` is an OBFUSCATED,
+         VOLATILE class: present on some entity pages, entirely absent on
+         others. Kept as a fallback only.
+    Anchoring on B alone silently returned zero merchants for whole cities.
+
+    ⚠️ ENTITY URLs ARE SESSION-SCOPED. Each results fetch mints a fresh
+    `?...&ts=` token; the same hotel yields a different URL every run. A URL from
+    an earlier fetch often loads a page with NO offer block. Always pass a href
+    captured in the SAME run — never a cached/persisted one.
+
+    RETRIES: extraction is FLAKY, not deterministic. Measured Aug 2026: the same
+    6 entity URLs returned 4/6 "ok" on one pass and 6/6 on the next two, with
+    the SAME client. Ruled out as causes: URL time-decay (identical result at
+    0/5/15/30/60s after the search) and rate-limiting (rapid-fire and 2s-paced
+    both scored 6/6). It is simply transient, so `no_offers` is retried once by
+    default — without it those misses silently became "no merchant".
+
+    STATUS values (never raise into the caller):
+      "ok"        offers found
+      "no_offers" page fetched+parsed, no merchant block (after retries)
+      "no_url"    caller passed nothing
+      "error"     fetch/parse blew up
+    """
+    import re as _re
+    from selectolax.lexbor import LexborHTMLParser as _P
+    if not entity_href:
+        return {"status": "no_url", "offers": []}
+    url = ("https://www.google.com" + entity_href
+           if entity_href.startswith("/travel/") else entity_href)
+    if "gl=" not in url:  # sellers for the user's own market, as in fetch()
+        try:
+            import settings as S
+            url += ("&" if "?" in url else "?") + "gl=" + (S.get("country") or "US").lower()
+        except Exception:
+            pass
+
+    # In-run page cache: a multi-city sweep can hit the same 2.3MB entity page
+    # more than once. Keyed by URL, so session-scoped tokens stay correct.
+    if _page_cache is not None and url in _page_cache:
+        return _page_cache[url]
+
+    if client is None:
+        import primp
+        client = primp.Client(impersonate=_IMPERSONATE)
+
+    result = {"status": "error", "offers": []}
+    for attempt in range(max(1, int(retries) + 1)):
+        try:
+            doc = _P(client.get(url, timeout=timeout).text)
+        except Exception:
+            result = {"status": "error", "offers": []}
+            if attempt < retries:
+                time.sleep(1.0 + attempt)
+            continue
+
+        found = {}
+
+        def _add(merchant, price):
+            merchant = (merchant or "").strip().replace("_", " ")
+            if not merchant or len(merchant) > 40:
+                return
+            if merchant not in found or (found[merchant] is None and price is not None):
+                found[merchant] = price
+
+        def _price_near(node, max_up=6):
+            cur, depth = node, 0
+            while cur is not None and depth < max_up:
+                cur = cur.parent
+                depth += 1
+                if cur is None:
+                    break
+                m = _re.search(_CUR_RE, cur.text(strip=True))
+                if m:
+                    try:
+                        return float(m.group(1).replace(",", ""))
+                    except ValueError:
+                        return None
+            return None
+
+        # A. stable aria-label path
+        for nd in doc.css("[aria-label]"):
+            label = nd.attributes.get("aria-label", "")
+            if label.startswith("Visit site for"):
+                _add(label.replace("Visit site for", ""), _price_near(nd))
+
+        # B. legacy obfuscated data-id path
+        for nd in doc.css("div[data-id]"):
+            did = nd.attributes.get("data-id", "")
+            if did.startswith("j2tiVc_"):
+                m = _re.search(_CUR_RE, nd.text(strip=True))
+                price = float(m.group(1).replace(",", "")) if m else None
+                _add(did.split("_", 1)[1], price)
+
+        offers = [{"merchant": k, "price": v} for k, v in found.items() if v is not None]
+        offers.sort(key=lambda o: o["price"])
+        if offers:
+            result = {"status": "ok", "offers": offers}
+            break
+        result = {"status": "no_offers", "offers": []}
+        if attempt < retries:
+            time.sleep(1.0 + attempt)  # transient; see RETRIES note above
+
+    if _page_cache is not None:
+        _page_cache[url] = result
+    return result
+
+
+
+
+def fetch(params, location):
+    """GET Google Hotels' results page for a city (TLS certificates verified).
+
+    Adds gl=<your country> so the sellers and prices are for
+    your own market (settings.py "country"), not the server's guess."""
+    import primp
+    try:
+        import settings as S
+        params = {"gl": (S.get("country") or "US").lower(), **params}
+    except Exception:
+        pass
+    if not location:
+        raise ValueError("No location provided for hotel search.")
+    slug = location.strip().replace(" ", "+").lower()
+    res = primp.Client(impersonate=_IMPERSONATE).get(f"https://www.google.com/travel/hotels/{slug}", params=params)
+    assert res.status_code == 200, f"Google Hotels returned HTTP {res.status_code}"
+    return res
+
+
+def run(location, checkin, checkout, adults=1, limit=8, currency="USD", tries=4, cache_ttl=3600,
+        merchants=False, max_workers=6, merchant_retries=1, _page_cache=None):
+    from selectolax.lexbor import LexborHTMLParser
+    try:
+        from _common import cache_get, cache_set, normalize_currency, throttle, backoff
+    except ImportError:
+        import os as _os
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from _common import cache_get, cache_set, normalize_currency, throttle, backoff
+
+    currency = normalize_currency(currency, default="USD")
+    y1, m1, d1 = map(int, checkin.split("-"))
+    y2, m2, d2 = map(int, checkout.split("-"))
+    nights = max(1, (date(y2, m2, d2) - date(y1, m1, d1)).days)
+
+    # Cache key must include `merchants` AND `limit`: enrichment only touches
+    # rows[:limit], so a limit=2 run would otherwise satisfy a later limit=8 read
+    # and hand back rows 3-8 permanently un-enriched with no way to tell.
+    key = ("hotel_fares", location, checkin, checkout, currency, bool(merchants), int(limit))
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return nights, (hit[0]["price"] if hit else None), hit[:int(limit)]
+
+    min_per_night = _MIN_PER_NIGHT.get(currency, _MIN_PER_NIGHT_DEFAULT)
+    min_total = min_per_night * nights
+
+    ts = build_ts(location, checkin, checkout, currency)
+    rows = []
+    for attempt in range(tries):
+        throttle()  # process-wide pacing; Google returns empty on rapid-fire
+        try:
+            res = fetch({"ts": ts, "hl": "en", "curr": currency}, location)
+        except AssertionError as e:  # HTTP 429 after a burst: back off and retry, never crash
+            if attempt + 1 < tries:
+                backoff(attempt)
+                continue
+            raise RuntimeError(f"{e} on {tries} tries; wait a minute and run again") from None
+        parser = LexborHTMLParser(res.text)
+        cards = parser.css("div.uaTTDe")
+        rows = []
+        for c in cards:
+            nm = c.css_first("h2.BgYkof")
+            nm = nm.text(strip=True) if nm else None
+            if not nm or any(j in nm.lower() for j in JUNK):
+                continue
+            txt = c.text(strip=True)
+            # sanity: confirm the card is actually for our night-count
+            nmatch = re.search(r"(\d+)\s*night", txt)
+            # shared _CUR_RE (was a divergent inline copy missing CNY)
+            prices = re.findall(_CUR_RE, txt)
+            if not prices:
+                continue
+            try:
+                price = float(prices[0].replace(",", ""))
+            except ValueError:
+                continue
+            # currency-aware per-night floor, NOT a flat `< 10` on the total
+            if price < min_total:
+                continue
+            rating = None
+            rel = c.css_first("span.KFi5wf.lA0BZ")
+            if rel:
+                try:
+                    rating = float(rel.text(strip=True))
+                except ValueError:
+                    pass
+            # Google Hotels entity URL (re-added — the rewrite had dropped it)
+            url = None
+            a = c.css_first("a[href]")
+            if a:
+                href = a.attributes.get("href")
+                if href and href.startswith("/travel/"):
+                    url = "https://www.google.com" + href
+                elif href and href.startswith("http"):
+                    url = href
+            rows.append({"name": nm, "price": price, "rating": rating,
+                         "nights_on_card": int(nmatch.group(1)) if nmatch else None,
+                         "url": url, "merchant": None, "offers": None,
+                         "merchant_status": "not_requested"})
+        if rows:
+            break
+        backoff(attempt)  # jittered exponential; desyncs concurrent workers
+
+    rows.sort(key=lambda h: h["price"])
+
+    # Opt-in: resolve WHICH booking site quotes each price.
+    # Entity URLs are session-scoped, so these MUST be consumed in the same run
+    # that produced them — hence enriching here rather than lazily on read.
+    # PARALLEL: measured 2.3x faster than serial (6 fetches 3.8s -> 1.6s).
+    if merchants and rows:
+        import primp
+        from concurrent.futures import ThreadPoolExecutor
+        targets = rows[:int(limit)]
+        page_cache = {} if _page_cache is None else _page_cache
+
+        def _enrich(h):
+            # primp clients are not documented thread-safe: one per worker.
+            cl = primp.Client(impersonate=_IMPERSONATE)
+            return h, fetch_offers(h.get("url"), client=cl, retries=merchant_retries,
+                                   _page_cache=page_cache)
+
+        workers = max(1, min(int(max_workers), len(targets)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for h, result in ex.map(_enrich, targets):
+                h["merchant_status"] = result["status"]
+                if result["offers"]:
+                    h["offers"] = result["offers"]
+                    h["merchant"] = result["offers"][0]["merchant"]
+                    best = result["offers"][0]["price"]
+                    # The card's headline "from" price and the cheapest named
+                    # offer are DIFFERENT numbers and often disagree. Surface it
+                    # rather than letting the user assume the headline is best.
+                    h["best_offer_price"] = best
+                    h["beats_headline"] = round(h["price"] - best, 2) if best < h["price"] else 0
+
+    cache_set(key, rows)
+    lowest = rows[0]["price"] if rows else None
+    return nights, lowest, rows[:int(limit)]
+
+
+def run_flex(location, checkin, checkout, span=2, **kw):
+    """Scan check-in dates from -span..+span days, keeping the SAME trip length.
+
+    Hotel rates swing hard on weekends, so a 2-day shift often beats any amount
+    of hotel-hopping. Returns [{"checkin","checkout","nights","lowest","hotels"}]
+    sorted cheapest-first. Reuses run()'s cache, so re-scans are nearly free.
+    """
+    from datetime import timedelta
+    d1 = date(*map(int, checkin.split("-")))
+    d2 = date(*map(int, checkout.split("-")))
+    trip = (d2 - d1).days
+    out = []
+    for off in range(-int(span), int(span) + 1):
+        ci = d1 + timedelta(days=off)
+        co = ci + timedelta(days=trip)
+        if ci < date.today():
+            continue  # never quote a check-in in the past
+        n, lowest, hotels = run(location, ci.isoformat(), co.isoformat(), **kw)
+        out.append({"checkin": ci.isoformat(), "checkout": co.isoformat(),
+                    "nights": n, "lowest": lowest, "hotels": hotels,
+                    "offset_days": off})
+    out.sort(key=lambda r: (r["lowest"] is None, r["lowest"]))
+    return out
+
+
+def run_cities(cities, checkin, checkout, **kw):
+    """Price several cities in ONE invocation, sharing the entity-page cache.
+
+    Trips are multi-stop; running N separate processes pays N cold starts and
+    throws away the shared cache. Returns [{"city", "nights", "lowest",
+    "hotels", "error"}] in the order given.
+    """
+    page_cache = {}
+    results = []
+    for city in cities:
+        city = city.strip()
+        if not city:
+            continue
+        try:
+            n, lowest, hotels = run(city, checkin, checkout, _page_cache=page_cache, **kw)
+            results.append({"city": city, "nights": n, "lowest": lowest,
+                            "hotels": hotels, "error": None})
+        except Exception as e:  # one bad city must not kill the sweep
+            results.append({"city": city, "nights": None, "lowest": None,
+                            "hotels": [], "error": f"{type(e).__name__}: {e}"})
+    return results
+
+
+def save_snapshot(payload, path=None):
+    """Append a timestamped snapshot to a JSONL file for drift tracking.
+
+    Markdown planning notes go stale silently; this gives an append-only record
+    so "USD 14/nt in July" can be compared against today instead of trusted.
+    Returns the path written.
+    """
+    import json as _json
+    if path is None:
+        d = os.path.join(os.path.expanduser("~"), ".cache", "free-travel-pricing")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "hotel-fares-snapshots.jsonl")
+    rec = dict(payload)
+    rec["snapshot_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(_json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except OSError as e:
+        return f"(snapshot failed: {e})"
+    return path
+
+
+def _fmt_hotel(h, nights, currency, show_merchants, show_links):
+    """Render one hotel row (+ its offer lines). Shared by all output modes."""
+    lines = []
+    per = h["price"] / nights
+    rating = f"{h['rating']}" if h["rating"] else "-"
+    warn = "" if (h["nights_on_card"] in (None, nights)) else f"  ⚠️card={h['nights_on_card']}nt"
+    if h.get("merchant"):
+        via = f" | via {h['merchant']}"
+    elif show_merchants:
+        via = f" | ⚠️ merchant {h.get('merchant_status', 'unknown')}"
+    else:
+        via = ""
+    # flag when a named offer undercuts the headline "from" price
+    beat = ""
+    if h.get("beats_headline"):
+        beat = f"  💰 best offer {currency}{h['best_offer_price']:.0f} (-{h['beats_headline']:.0f})"
+    lines.append(f"  TOTAL {currency}{h['price']:<8.0f} ({per:>5.0f}/nt) | rating {rating:<4} | "
+                 f"{h['name'][:44]}{via}{warn}{beat}")
+    for o in (h.get("offers") or [])[1:]:
+        lines.append(f"        {'':>14}{currency}{o['price']:<8.0f} via {o['merchant']}")
+    if show_links and h.get("url"):
+        lines.append(f"        {h['url']}")
+    return lines
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__)
+        return 1
+    location, checkin, checkout = argv[0], argv[1], argv[2]
+    # optional positional: adults, limit, currency
+    # flags: --links --merchants --json --no-cache --flex[=N] --cities=A,B --save[=path]
+    pos = [x for x in argv[3:] if not x.startswith("-")]
+    flags = [x for x in argv[3:] if x.startswith("-")]
+
+    def _flag_val(name, default=None):
+        for f in flags:
+            if f == name:
+                return default
+            if f.startswith(name + "="):
+                return f.split("=", 1)[1]
+        return None
+
+    adults = pos[0] if len(pos) > 0 else 1
+    limit = pos[1] if len(pos) > 1 else 8
+    import settings as S
+    currency = S.cur(pos[2] if len(pos) > 2 else None)
+    show_links = "--links" in flags
+    show_merchants = "--merchants" in flags
+    as_json = "--json" in flags
+    cache_ttl = 0 if "--no-cache" in flags else 3600
+    workers = int(_flag_val("--workers") or 6)
+
+    has_flex = any(f == "--flex" or f.startswith("--flex=") for f in flags)
+    flex_span = int(_flag_val("--flex", "2") or 2) if has_flex else 0
+    cities_raw = _flag_val("--cities")
+    has_save = any(f == "--save" or f.startswith("--save=") for f in flags)
+    save_path = _flag_val("--save", "") or None
+
+    common = dict(adults=adults, limit=limit, currency=currency,
+                  cache_ttl=cache_ttl, merchants=show_merchants, max_workers=workers)
+
+    # ---- multi-city sweep ----------------------------------------------------
+    if cities_raw:
+        cities = [c for c in cities_raw.split(",") if c.strip()]
+        results = run_cities(cities, checkin, checkout, **common)
+        payload = {"mode": "cities", "checkin": checkin, "checkout": checkout,
+                   "currency": currency, "adults_requested": int(adults),
+                   "adults_applied": False, "results": results}
+        if has_save:
+            print(f"[snapshot] {save_snapshot(payload, save_path)}")
+        if as_json:
+            import json
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        for r in results:
+            if r["error"]:
+                print(f"=== {r['city']}: ERROR {r['error']}")
+                continue
+            print(f"=== {r['city']}  {checkin} -> {checkout}  "
+                  f"({r['nights']} nights, {currency})  lowest: {r['lowest']}")
+            for h in r["hotels"]:
+                for line in _fmt_hotel(h, r["nights"], currency, show_merchants, show_links):
+                    print(line)
+        return 0
+
+    # ---- flexible dates ------------------------------------------------------
+    if has_flex:
+        scans = run_flex(location, checkin, checkout, span=flex_span, **common)
+        payload = {"mode": "flex", "location": location, "span_days": flex_span,
+                   "currency": currency, "adults_requested": int(adults),
+                   "adults_applied": False, "scans": scans}
+        if has_save:
+            print(f"[snapshot] {save_snapshot(payload, save_path)}")
+        if as_json:
+            import json
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        print(f"=== {location}  flexible +/-{flex_span}d  ({currency}) — cheapest first ===")
+        for s in scans:
+            tag = "  <-- original" if s["offset_days"] == 0 else ""
+            print(f"  {s['checkin']} -> {s['checkout']}  ({s['nights']}nt)  "
+                  f"lowest {currency}{s['lowest']}{tag}")
+        best = scans[0] if scans else None
+        if best and best["offset_days"] != 0:
+            print(f"\nBest window {best['checkin']} -> {best['checkout']}:")
+            for h in best["hotels"]:
+                for line in _fmt_hotel(h, best["nights"], currency, show_merchants, show_links):
+                    print(line)
+        return 0
+
+    # ---- single city ---------------------------------------------------------
+    nights, lowest, hotels = run(location, checkin, checkout, **common)
+    payload = {"mode": "single", "location": location, "checkin": checkin,
+               "checkout": checkout, "nights": nights, "currency": currency,
+               "lowest": lowest, "adults_requested": int(adults),
+               "adults_applied": False, "merchants_requested": show_merchants,
+               "hotels": hotels}
+    if has_save:
+        print(f"[snapshot] {save_snapshot(payload, save_path)}")
+    if as_json:
+        import json
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"=== {location}  {checkin} -> {checkout}  ({nights} nights, {currency}) ===")
+    # Do NOT silently imply occupancy was applied — it is not encoded in `ts=`.
+    if int(adults) > 1:
+        print(f"⚠️  adults={adults} requested but NOT applied — Google Hotels `ts=` has no "
+              f"working occupancy field (tested). Prices below are standard/base occupancy.")
+    print(f"lowest total: {lowest}")
+    if not hotels:
+        print("  (no results — try re-running; Google Hotels returns thin results transiently)")
+    for h in hotels:
+        for line in _fmt_hotel(h, nights, currency, show_merchants, show_links):
+            print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

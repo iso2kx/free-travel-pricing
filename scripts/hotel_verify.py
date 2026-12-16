@@ -1,0 +1,1713 @@
+#!/usr/bin/env python
+"""hotel_verify.py — REAL dated hotel prices + availability, live on Booking.com, Agoda and Trip.com (browser).
+
+Unlike hotel_fares.py (Google Hotels), this returns prices for your EXACT dates,
+confirms the room actually appears for that span, and classifies room TYPE
+(dorm bed vs private room) — the three things Google Hotels list cards cannot do.
+
+WHY THIS EXISTS
+  Google Hotels overview cards always quote a "tonight, 1 night"
+  rate and ignore the date params entirely (verified: the ths protobuf carries
+  the dates correctly, but the overview endpoint returns today's 1-night price).
+  They also never check availability, so sold-out hotels still show a price.
+  Booking.com's search URL honors checkin/checkout, so it is the truth source.
+
+REQUIREMENTS
+  A Chromium browser the script can drive (Chrome DevTools Protocol). browser.py finds one: your
+  FTP_CDP_URL / "browser" setting, agent-browser, a browser on a common debugging port, or an
+  installed Chrome/Edge started off-screen with an EMPTY profile. No account or login is used.
+  Use a WINDOWED browser: Booking.com sends headless Chrome a page with no hotels (tested 2026-12-16).
+
+USAGE
+  python hotel_verify.py CITY CHECKIN CHECKOUT [--currency EUR] [--private] [--port N]
+  python hotel_verify.py "Lisbon, Portugal" 2027-04-14 2027-04-17 --currency EUR
+  python hotel_verify.py "Lisbon, Portugal" 2027-04-14 2027-04-17 --private   # private/entire-place only
+
+OUTPUT
+  JSON: cheapest-first list with total, per-night, room TYPE (dorm/private),
+  review score, distance-from-centre, and the direct /hotel/ property URL.
+"""
+import json, urllib.request, socket, base64, os, struct, time, urllib.parse, re, sys, argparse, uuid
+
+DORM = re.compile(r"bed in|dormitory|\bdorm\b|\bbunk\b|mixed dorm|capsule|\bpod\b|\d+-bed", re.I)
+PRIV = re.compile(r"private|double|twin|single|studio|apartment|suite|triple|family|deluxe|"
+                  r"standard|\broom\b|\bking\b|\bqueen\b|superior|villa|cabin|loft|"
+                  r"entire (?:place|home|unit)", re.I)
+
+
+def _ws(page, port):
+    path = page["webSocketDebuggerUrl"].split(str(port), 1)[1]
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    k = base64.b64encode(os.urandom(16)).decode()
+    s.sendall((f"GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+               f"Connection: Upgrade\r\nSec-WebSocket-Key: {k}\r\n"
+               f"Sec-WebSocket-Version: 13\r\n\r\n").encode())
+    assert b"101" in s.recv(4096), "WebSocket upgrade failed"
+    return s
+
+
+# A single reusable tab id, tagged so we can find/reuse/clean it across calls
+# instead of leaking a fresh tab on every verify().
+_REUSE_URL_TAG = "about:blank#ftp-hotel-verify"
+
+
+def _close_tab(tab_id, port):
+    """Close a CDP tab by id (best-effort)."""
+    try:
+        req = urllib.request.Request(f"http://localhost:{port}/json/close/{tab_id}", method="GET")
+        req.add_header("Host", "localhost")
+        urllib.request.urlopen(req, timeout=5).read()
+    except Exception:
+        pass
+
+
+def _open_or_reuse_tab(port):
+    """Return (tab_dict, created_bool). Reuse our tagged scratch tab if it's still
+    open; otherwise open a fresh one tagged so the next call reuses it. This stops
+    the tab-leak where every call spawned a new tab that never got closed."""
+    try:
+        targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+        for t in targets:
+            if t.get("type") == "page" and t.get("url", "").endswith("#ftp-hotel-verify"):
+                return t, False
+    except Exception:
+        pass
+    req = urllib.request.Request(
+        f"http://localhost:{port}/json/new?{urllib.parse.quote(_REUSE_URL_TAG, safe='#:/?=')}",
+        method="PUT")
+    req.add_header("Host", "localhost")
+    tab = json.load(urllib.request.urlopen(req, timeout=8))
+    # NOTE: never call Target.activateTarget / Page.bringToFront here. Verification
+    # is background work -- stealing focus interrupts whatever the user is doing.
+    # browser.py starts its own browser off-screen for the same reason.
+    return tab, True
+
+
+def _mk(s):
+    st = {"id": 0}
+    def send(p):
+        d = p.encode(); h = bytearray([0x81]); n = len(d); m = os.urandom(4)
+        if n < 126: h.append(0x80 | n)
+        elif n < 65536: h.append(0x80 | 126); h += struct.pack(">H", n)
+        else: h.append(0x80 | 127); h += struct.pack(">Q", n)
+        h += m; s.sendall(bytes(h) + bytes(b ^ m[i % 4] for i, b in enumerate(d)))
+    def recv():
+        b = s.recv(2); ln = b[1] & 0x7F
+        if ln == 126: ln = struct.unpack(">H", s.recv(2))[0]
+        elif ln == 127: ln = struct.unpack(">Q", s.recv(8))[0]
+        buf = b""
+        while len(buf) < ln: buf += s.recv(ln - len(buf))
+        return json.loads(buf.decode())
+    def cdp(m, p=None):
+        st["id"] += 1
+        send(json.dumps({"id": st["id"], "method": m, "params": p or {}}))
+        while True:
+            x = recv()
+            if x.get("id") == st["id"]:
+                return x
+    return cdp
+
+
+SCRAPE = r"""
+(() => {
+  const cards = Array.from(document.querySelectorAll('[data-testid="property-card"]'));
+  const out = [];
+  for (const c of cards) {
+    const g = (id) => { const e=c.querySelector('[data-testid="'+id+'"]'); return e?(e.innerText||'').trim():''; };
+    const name = g('title');
+    let price = g('price-and-discounted-price');
+    if(!price){const m=c.innerText.match(/(?:S\$|US\$|€|\$|£)\s?[\d.,]+/);if(m)price=m[0];}
+    const score = g('review-score');
+    const dist = g('distance');
+    const unit = g('recommended-units').replace(/\n/g,' | ');
+    const addr = g('address-link');
+    const config = g('property-card-unit-configuration');
+    const taxes = g('taxes-and-charges');
+    // star class (big hotels expose an aria-label like "4 out of 5 stars" / "4-star hotel")
+    const starEl = c.querySelector('[aria-label*="star"]');
+    let star = '';
+    if(starEl){ const m=(starEl.getAttribute('aria-label')||'').match(/(\d)\s*(?:out of 5 )?star/i); if(m) star=m[1]; }
+    const txt = c.innerText;
+    const beach = (txt.match(/[\d.]+\s*km from beach/i)||[''])[0];
+    const left  = (txt.match(/(?:only\s*)?\d+\s+left at this price/i)||txt.match(/We have \d+ left/i)||[''])[0];
+    const a = c.querySelector('a[href*="/hotel/"]');
+    const href = a ? a.href.split('?')[0] : '';
+    if(name) out.push({
+      name, price,
+      score: score.replace(/\n/g,' ').trim(),
+      dist, unit: unit.slice(0,140),
+      addr, config: config.slice(0,90), taxes, star, beach, left,
+      cancel: /free cancellation/i.test(txt),
+      prepay: /no prepayment/i.test(txt),
+      newbadge: /New to Booking/i.test(txt),
+      href,
+    });
+  }
+  return JSON.stringify(out);
+})()
+"""
+
+
+AGODA_SCRAPE = r"""
+(() => {
+  const cards = Array.from(document.querySelectorAll(
+    'li.PropertyCard, [data-selenium="hotel-item"], ol.hotel-list-container > li'));
+  const out = [];
+  const seen = new Set();
+  for (const c of cards) {
+    const q = (s) => { const e = c.querySelector(s); return e ? (e.innerText||'').trim() : ''; };
+    const txt = (c.innerText || '').replace(/\s+/g, ' ');
+    const name = q('[data-selenium="hotel-name"]');
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    // price: display-price is the bare number, final-price includes the currency.
+    // Never fall back to a bare regex over the card — it grabs the struck-out
+    // "Original price" and silently reports a fare nobody can book.
+    let price = q('[data-selenium="display-price"]')
+             || q('[data-selenium="fpc-room-price"]')
+             || q('[data-selenium="final-price"]');
+    // review block reads "Average rating Exceptional 9.1 out of 10 with 7,849 reviews"
+    const rv = q('[data-selenium="property-card-review"]')
+            || q('[data-selenium="ReviewWithDemographic"]');
+    const sm = rv.match(/([\d.]+)\s*out of\s*10/i);
+    const rm = rv.match(/with\s*([\d,]+)\s*review/i) || txt.match(/([\d,]+)\s*reviews?/i);
+    const scoreOut = (sm ? sm[1] : '') + (rm ? ' | ' + rm[1] + ' reviews' : '');
+    const area = q('[data-selenium="area-city-text"]') || q('[data-selenium="area-city"]');
+    // distance-to-centre is embedded in the area string: "... - 25.9 km to centre"
+    const dm = area.match(/([\d.]+)\s*km to cent/i);
+    const unit = q('[data-selenium="room-type-name"]')
+              || q('[data-element-name="property-card-room-type"]');
+    // star class comes from an aria-label like "4 stars out of 5"
+    let sc_star = '';
+    const starEl = c.querySelector('[data-selenium="hotel-star-rating"], [aria-label*="stars out of"]');
+    if (starEl) {
+      const sl = starEl.getAttribute('aria-label') || starEl.innerText || '';
+      const mm = sl.match(/(\d)\s*stars? out of/i);
+      if (mm) sc_star = mm[1];
+    }
+    const a = c.querySelector('a[href*="/hotel/"], a[href]');
+    const href = a ? (a.href || '').split('?')[0] : '';
+    out.push({
+      name: name,
+      price: price,
+      score: scoreOut.trim(),
+      dist: dm ? dm[1] + ' km to centre' : '',
+      unit: (unit || '').slice(0, 140),
+      addr: area.split(' - ')[0],
+      taxes: /includes taxes|after taxes/i.test(txt) ? 'includes taxes' : '',
+      star: sc_star,
+      beach: '',
+      left: (txt.match(/only\s*\d+\s*(?:rooms?\s*)?left/i) || [''])[0],
+      cancel: /free cancellation|cancel free/i.test(txt),
+      prepay: /pay at (the )?(hotel|property)|book now,? pay/i.test(txt),
+      newbadge: false,
+      href: href
+    });
+  }
+  return JSON.stringify(out);
+})()
+"""
+
+
+def _booking_url(city, checkin, checkout, currency, adults, rooms, children, nflt):
+    return (f"https://www.booking.com/searchresults.html?ss={urllib.parse.quote(city)}"
+            f"&checkin={checkin}&checkout={checkout}&group_adults={adults}&no_rooms={rooms}"
+            f"&group_children={children}&selected_currency={currency}&order=price{nflt}")
+
+
+_AGODA_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "agoda_citysearch_template.json")
+_AGODA_HEADERS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "agoda_headers.json")
+
+
+def _locale(country=None):
+    """Trip.com locale for the user's own country (en-US, en-GB...; en-US where Trip.com has no
+    English site for that country). Shared with tripcom_flights.py."""
+    from tripcom_flights import trip_locale
+    return trip_locale(country)
+
+
+def _origin():
+    try:
+        import settings as _S
+        return (_S.get("country") or "US").upper()
+    except Exception:
+        return "US"
+
+
+def _port(port):
+    """--port wins; else find a browser (browser.py: your setting, agent-browser, an open port,
+    or an installed Chrome started off-screen with an empty profile)."""
+    if port:
+        return int(port)
+    import browser
+    return browser.port()
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    """Great-circle km. GraphQL rows carry coords but no distance string."""
+    try:
+        import math
+        r = 6371.0
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp = math.radians(lat2 - lat1)
+        dl = math.radians(lon2 - lon1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2 * r * math.asin(math.sqrt(a))
+    except Exception:
+        return None
+
+
+def _agoda_headers():
+    """Headers for POST /graphql/search.
+
+    Agoda returns HTTP 400 for a bare content-type-only POST: the AG-* headers are
+    REQUIRED, not decoration. x-gate-meta is base64 of
+    "<epoch_ms>|<uuid4>|/graphql/search" and is regenerated per call -- replaying a
+    captured token works today but is exactly the kind of thing that starts 400ing
+    later.
+    """
+    try:
+        with open(_AGODA_HEADERS, encoding="utf-8") as f:
+            h = dict(json.load(f))
+    except Exception:
+        h = {"accept": "*/*", "content-type": "application/json",
+             "AG-LANGUAGE-LOCALE": "en-us", "AG-PAGE-TYPE-ID": "103", "AG-CID": "-1",
+             "AG-REQUEST-ATTEMPT": "1", "AG-RETRY-ATTEMPT": "0"}
+    try:
+        import settings as _S
+        h["ag-debug-override-origin"] = (_S.get("country") or "US").upper()
+    except Exception:
+        h["ag-debug-override-origin"] = "US"
+    gate = f"{int(time.time() * 1000)}|{uuid.uuid4()}|/graphql/search"
+    h["x-gate-meta"] = base64.b64encode(gate.encode()).decode()
+    h["AG-CORRELATION-ID"] = str(uuid.uuid4())
+    h["AG-REQUEST-ID"] = str(uuid.uuid4())
+    h["AG-ANALYTICS-SESSION-ID"] = str(uuid.uuid4())
+    return h
+
+
+def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, children,
+                        port, city_id, nights):
+    """Query Agoda's own POST /graphql/search (operation `citySearch`) from inside a
+    CDP tab, and parse the structured payload.
+
+    Why this exists: the rendered search page does NOT expose room type or the
+    tax-exclusive rate, and its data-selenium hooks drift without notice. The
+    GraphQL endpoint the page itself calls returns both, plus ~3x the inventory
+    (no lazy-render/scroll ceiling). Request body is a captured template with only
+    the search fields re-written -- the operation is huge and full of feature flags
+    we must not invent.
+
+    Returns (rows, err). Never raises.
+    """
+    try:
+        with open(_AGODA_TEMPLATE, encoding="utf-8") as f:
+            body = json.load(f)
+    except Exception as e:
+        return [], f"missing/unreadable GraphQL template: {e}"
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    ci_full = f"{checkin}T00:00:00.000Z"
+    co_full = f"{checkout}T00:00:00.000Z"
+
+    v = body.get("variables", {})
+    try:
+        csr = v["CitySearchRequest"]
+        csr["cityId"] = int(city_id)
+        sc = csr["searchRequest"]["searchCriteria"]
+        sc.update({"bookingDate": now, "checkInDate": ci_full,
+                   "localCheckInDate": checkin, "los": nights, "rooms": rooms,
+                   "adults": adults, "children": children, "currency": currency})
+        ps = v["PricingSummaryRequest"]["pricing"]
+        ps.update({"bookingDate": now, "checkIn": ci_full, "checkout": co_full,
+                   "localCheckInDate": checkin, "localCheckoutDate": checkout,
+                   "currency": currency})
+        # fresh anonymous ids + the user's own country on every call. The template ships with
+        # placeholders only (ipAddress 0.0.0.0; Agoda takes the real address from the connection).
+        vid, sid, cc = str(uuid.uuid4()), str(uuid.uuid4()), _origin()
+        csr["searchRequest"]["searchContext"].update({"userId": vid, "searchId": sid, "origin": cc, "userOrigin": cc})
+        ci_ = v["PricingSummaryRequest"]["context"]["clientInfo"]
+        ci_.update({"userId": vid, "searchId": sid, "origin": cc})
+        occ = (v.get("ContentSummaryRequest") or {}).get("context", {}).get("occupancy")
+        if isinstance(occ, dict) and "checkIn" in occ:
+            occ["checkIn"] = ci_full
+    except (KeyError, TypeError) as e:
+        return [], f"GraphQL template shape changed, cannot re-template: {e}"
+
+    s = tab = None
+    try:
+        tab, _c = _open_or_reuse_tab(port)
+        time.sleep(1)
+        page = next((t for t in json.load(urllib.request.urlopen(
+            f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
+        s = _ws(page, port); cdp = _mk(s)
+        cdp("Page.navigate", {"url": "https://www.agoda.com/"})
+        time.sleep(9)
+        js = ("(async()=>{try{const r=await fetch('/graphql/search',{method:'POST',"
+              "headers:" + json.dumps(_agoda_headers()) + ","
+              "body:" + json.dumps(json.dumps(body, separators=(",", ":"))) + "});"
+              "if(!r.ok) return JSON.stringify({__err:'HTTP '+r.status});"
+              "const t=await r.text(); return t;}"
+              "catch(e){return JSON.stringify({__err:String(e)})}})()")
+        r = cdp("Runtime.evaluate", {"expression": js, "awaitPromise": True,
+                                     "returnByValue": True})
+        raw = r.get("result", {}).get("result", {}).get("value") or ""
+    except Exception as e:
+        return [], f"CDP/GraphQL call failed: {e}"
+    finally:
+        if s:
+            s.close()
+            if tab:
+                _close_tab(tab["id"], port)
+
+    if not raw:
+        return [], "empty GraphQL response"
+    try:
+        j = json.loads(raw)
+    except Exception as e:
+        return [], f"GraphQL response not JSON: {e}"
+    if isinstance(j, dict) and j.get("__err"):
+        return [], f"GraphQL: {j['__err']}"
+    if j.get("errors"):
+        return [], f"GraphQL errors: {str(j['errors'])[:200]}"
+
+    props = (((j.get("data") or {}).get("citySearch") or {}).get("properties")) or []
+    if not props:
+        return [], "GraphQL returned 0 properties (schema drift or genuinely no stock)"
+
+    # city centre = median of returned coords; good enough for a relative distance
+    # column and costs no extra request.
+    _lats = sorted(x for x in ((((q.get("content") or {}).get("informationSummary") or {})
+                                .get("geoInfo") or {}).get("latitude") for q in props)
+                   if isinstance(x, (int, float)))
+    _lons = sorted(x for x in ((((q.get("content") or {}).get("informationSummary") or {})
+                                .get("geoInfo") or {}).get("longitude") for q in props)
+                   if isinstance(x, (int, float)))
+    centre = ((_lats[len(_lats) // 2], _lons[len(_lons) // 2])
+              if _lats and _lons else None)
+
+    rows = []
+    for p in props:
+        if p.get("soldOut"):
+            continue
+        c = p.get("content") or {}
+        ii = c.get("informationSummary") or {}
+        name = ii.get("displayName") or ii.get("defaultName")
+        if not name:
+            continue
+        pricing = p.get("pricing") or {}
+        offers = pricing.get("offers") or []
+        room = {}
+        if offers:
+            ro = offers[0].get("roomOffers") or []
+            if ro:
+                room = ro[0].get("room") or {}
+        # Agoda returns BOTH shapes on the same node:
+        #   perRoomPerNight -> nightly rate
+        #   perBook         -> the whole-stay total for `los` nights
+        # Reading perRoomPerNight into "total" understated every multi-night quote by
+        # ~N x (found in testing, Aug 2026). Prefer perBook; fall back to nightly x nights.
+        excl = incl = None          # per-night
+        bexcl = bincl = None        # per-stay
+        for pr in (room.get("pricing") or []):
+            price = (pr.get("price") or {})
+            prpn = price.get("perRoomPerNight") or {}
+            excl = ((prpn.get("exclusive") or {}).get("display")) or excl
+            incl = ((prpn.get("inclusive") or {}).get("display")) or incl
+            pb = price.get("perBook") or {}
+            bexcl = ((pb.get("exclusive") or {}).get("display")) or bexcl
+            bincl = ((pb.get("inclusive") or {}).get("display")) or bincl
+        if incl is None and excl is None and bincl is None and bexcl is None:
+            continue
+        nightly = incl if incl is not None else excl
+        stay = bincl if bincl is not None else bexcl
+        if stay is None and nightly is not None:
+            stay = nightly * max(1, nights)
+        total = stay
+        rev = ((c.get("reviews") or {}).get("cumulative")) or {}
+        addr = ii.get("address") or {}
+        area = ((addr.get("area") or {}).get("name")) or ((addr.get("city") or {}).get("name")) or ""
+        enrich = (p.get("enrichment") or {}).get("roomInformation") or {}
+        geo = ii.get("geoInfo") or {}
+        hl = (c.get("highlight") or {})
+        li = (c.get("localInformation") or {})
+        lms = (li.get("landmarks") or {})
+
+        # Cancellation: the PROPERTY-level flag says "some room here is refundable",
+        # the ROOM-level flag is the one attached to the price we quote. 8 of 49
+        # properties advertise FreeCancellation while their cheapest room is
+        # NonRefundable -- quoting the property flag would be actively misleading.
+        pay = (pricing.get("payment") or {})
+        prop_cxl = ((pay.get("cancellation") or {}).get("cancellationType"))
+        room_cxl = (((room.get("payment") or {}).get("cancellation") or {})
+                    .get("cancellationType"))
+        free_cxl = (room_cxl == "FreeCancellation")
+        free_by = ((pay.get("cancellation") or {}).get("freeCancellationDate")) or ""
+
+        # Real distance from Agoda, in metres. Beats the haversine-vs-median guess.
+        dfc = (hl.get("cityCenter") or {}).get("distanceFromCityCenter")
+        # Agoda reports distanceFromCityCenter = 0.0 for most properties (verified
+        # 2026: 9 of 12 zeros in one city, incl. hotels 13 km out). Treat 0 as MISSING
+        # and fall back to haversine-from-median, never print a false "0.0 km".
+        if isinstance(dfc, (int, float)) and dfc > 0:
+            dist_s = f"{dfc / 1000:.1f} km from centre"
+        elif centre and geo.get("latitude") is not None:
+            d = _haversine_km(centre[0], centre[1], geo["latitude"], geo["longitude"])
+            dist_s = f"{d:.1f} km from centre" if d is not None else ""
+        else:
+            dist_s = ""
+
+        # Nearest station: the single most useful field for a pre-flight stopover.
+        transit = None
+        for t in (lms.get("transportation") or []):
+            if isinstance(t.get("distanceInM"), (int, float)):
+                if transit is None or t["distanceInM"] < transit["distanceInM"]:
+                    transit = t
+        top_lm = None
+        for t in (lms.get("topLandmark") or []):
+            if isinstance(t.get("distanceInM"), (int, float)):
+                if top_lm is None or t["distanceInM"] < top_lm["distanceInM"]:
+                    top_lm = t
+
+        usp = [u.get("summary") for u in (hl.get("uniqueAttributes") or [])
+               if u.get("summary")]
+        # NOTE: enrichment.roomInformation.facilities is a static SCHEMA list, not
+        # per-property data -- all 507 properties in a 6-city run returned the identical
+        # first-5 tuple incl. "Private pool". Do NOT surface it as property amenities.
+        facs = []
+        # highlight.favoriteFeatures IS per-property (variance-tested: 26 distinct
+        # value-sets across 49 properties, and it names "Airport transfer" only for
+        # hotels that actually run one).
+        amen = [f.get("title") for f in
+                ((hl.get("favoriteFeatures") or {}).get("features") or [])
+                if f.get("title")]
+        atmos = [a.get("name") for a in (ii.get("atmospheres") or []) if a.get("name")]
+        # enrichment.topSellingPoint: 39 distinct / 49 -> real, per-property
+        tsp = []
+        for t in ((p.get("enrichment") or {}).get("topSellingPoint") or []):
+            if t.get("tspType"):
+                tsp.append(f"{t['tspType']}"
+                           + (f" {t['value']}" if t.get("value") is not None else ""))
+        snips = []
+        for cr in (c.get("reviews") or {}).get("contentReview") or []:
+            for sn in ((cr.get("summaries") or {}).get("snippets") or []):
+                if sn.get("snippet"):
+                    snips.append({"text": sn["snippet"][:200],
+                                  "who": sn.get("demographicName"),
+                                  "rating": sn.get("reviewRating")})
+        disc = ((room.get("consolidatedAppliedDiscount") or {}).get("totalDiscount"))
+        rows.append({
+            "name": name,
+            "price": f"{total:.2f}",
+            "score": (f"{rev.get('score')}" if rev.get("score") else "")
+                     + (f" | {rev.get('reviewCount')} reviews" if rev.get("reviewCount") else ""),
+            "dist": dist_s,
+            # NOTE: this is a room SIZE hint, not a room-type string. Agoda's search
+            # payload has no room name, so _room_type() must not treat it as evidence
+            # of a private room -- a 12 sqm dorm bed would classify as PRIV.
+            "unit": "",
+            "_size_hint": (f"{enrich['cheapestRoomSizeSqm']:.0f} sqm"
+                           if enrich.get("cheapestRoomSizeSqm") else ""),
+            "addr": area,
+            "taxes": "includes taxes" if incl is not None else "",
+            "star": str(int(ii["rating"])) if isinstance(ii.get("rating"), (int, float)) else "",
+            "beach": "",
+            "left": (f"Only {room['availableRooms']} left"
+                     if isinstance(room.get("availableRooms"), int)
+                     and 0 < room["availableRooms"] <= 9 else ""),
+            "cancel": free_cxl,
+            "prepay": bool(((pay.get("payAtHotel") or {}).get("isEligible"))),
+            "newbadge": False,
+            "href": ("https://www.agoda.com"
+                     + ((ii.get("propertyLinks") or {}).get("propertyPage") or "")) or "",
+            # ---- GraphQL-only extras, absent from the DOM path ----
+            "_price_excl": excl,          # per-night, tax-exclusive
+            "_price_incl": incl,          # per-night, tax-inclusive
+            "_stay_excl": bexcl,          # whole-stay, tax-exclusive
+            "_stay_incl": bincl,          # whole-stay, tax-inclusive
+            "_room_sqm": enrich.get("cheapestRoomSizeSqm"),
+            "_avail_rooms": room.get("availableRooms"),
+            "_lat": geo.get("latitude"),
+            "_lon": geo.get("longitude"),
+            "_property_type": ii.get("propertyType"),
+            "_cxl_room": room_cxl,
+            "_cxl_property": prop_cxl,
+            "_free_cxl_until": free_by[:10] if free_by else "",
+            "_pay_later": bool(((pay.get("payLater") or {}).get("isEligible"))),
+            "_no_credit_card": bool(((pay.get("noCreditCard") or {}).get("isEligible"))),
+            "_transit_name": (transit or {}).get("landmarkName"),
+            "_transit_m": (transit or {}).get("distanceInM"),
+            "_landmark_name": (top_lm or {}).get("landmarkName"),
+            "_landmark_m": (top_lm or {}).get("distanceInM"),
+            "_near_transport": bool(hl.get("hasNearbyPublicTransportation")),
+            "_airport_transfer": bool(li.get("hasAirportTransfer")),
+            "_highlights": usp[:4],
+            "_facilities": facs[:12],
+            "_amenities": amen[:8],
+            "_atmospheres": atmos[:5],
+            "_selling_points": tsp[:4],
+            "_review_snippets": snips[:2],
+            "_discount": disc,
+            "_award_year": ii.get("awardYear"),
+            "_people_looking": ((c.get("propertyEngagement") or {}).get("peopleLooking")),
+            "_recent_bookings": (((p.get("enrichment") or {}).get("bookingHistory") or {})
+                                 .get("bookingCount") or {}).get("count"),
+        })
+    return rows, None
+
+
+# ---------------------------------------------------------------------------
+# Trip.com adapter (built + verified live, Sep 2026).
+#
+# How Trip.com serves the list page:
+#   * /hotels/list?city=<numeric id>&checkin=&checkout=&adult=&crn=&curr=&listFilters=
+#     SSR-renders the first 10 hotels into window.__NEXT_DATA__
+#     (props.pageProps.initListData.hotelList). Scrolling fires POST
+#     /restapi/soa2/34951/fetchHotelList for pages 2-3; after that a
+#     "Show more" button (.show-all-text) must be CLICKED for each further page.
+#   * Replaying fetchHotelList by hand returns an EMPTY hotelList (HTTP 200) --
+#     the request is session/sign-bound. So we drive the real page and harvest
+#     every fetchHotelList response through a fetch/XHR hook installed with
+#     Page.addScriptToEvaluateOnNewDocument.
+#   * cityName=/free text is IGNORED (a query for one city silently returned another).
+#     The numeric id comes from POST /restapi/soa2/34951/getHotelKeywords,
+#     which DOES replay fine from a trip.com origin.
+#   * listFilters grammar: comma-joined  <type>~<value>*<type>*<value>
+#       17~3*17*3        sort: lowest price incl. tax     (17|4 highest, 17|14 stars)
+#       6~9*6*9          guest rating 8+   (6~10 = 9+, 6~8 = 7+)  NOTE value != score
+#       23~10*23*10      free cancellation
+#       25~7*25*500      500+ reviews
+#       15~Range*15*<lo>|<hi>   nightly price band (currency of the request)
+#       75~TAG_495*75*495 hotel · TAG_505 serviced apt · TAG_513 apartment ·
+#                        TAG_519 hostel · TAG_510 homestay (OR-ed when repeated)
+#       9~<districtId>*9*<districtId>   district -- ids are per city; read them from
+#                        the page.
+#       14~<km>*14*<km>  straight-line radius from city centre -- honoured by the SSR
+#                        page ONLY; the fetchHotelList pages 2+ DROP it (verified: page-2
+#                        rows 25+ km out). verify(max_km=) post-
+#                        filters every merchant, so results stay correct; expect fewer rows.
+#   * Prices: roomInfo[0].priceInfo.priceExplanation = "Total price: USD 607\n1 unit
+#     x 8 nights incl. taxes & fees" -> that total IS the whole stay. priceInfo.price
+#     is NIGHTLY. priceInfoLayer.payInfo.total.content has the exact decimal.
+#     Rates at adult=1 include PER-BED dorm prices ("Room Rate Calculated Per Bed")
+#     -- room type comes from roomInfo[0].summary.physicsName, never from price.
+# ---------------------------------------------------------------------------
+_TRIPCOM_HOOK = r"""
+window.__tcl = window.__tcl || [];
+(function(){
+  if (window.__tclHooked) return; window.__tclHooked = true;
+  const want = u => /fetchHotelList/.test(u || '');
+  const of = window.fetch;
+  window.fetch = async function(i, o){
+    const u = (typeof i === 'string') ? i : (i && i.url);
+    const r = await of.apply(this, arguments);
+    if (want(u)) { try { window.__tcl.push(await r.clone().text()); } catch(e){} }
+    return r;
+  };
+  const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; return oo.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function(b){
+    if (want(this.__u)) { const x = this; x.addEventListener('load', () => { try { window.__tcl.push(x.responseText); } catch(e){} }); }
+    return os.apply(this, arguments);
+  };
+})();
+"""
+
+# Locate the "Show more" control that sits BELOW the last hotel card (the page has
+# ~13 other "Show more" links inside the filter sidebar -- clicking those does nothing).
+_TRIPCOM_MORE_JS = r"""(()=>{
+  const c=[...document.querySelectorAll('.hotel-card')]; const last=c[c.length-1];
+  const lb = last ? last.getBoundingClientRect().bottom + window.scrollY : 0;
+  const b=[...document.querySelectorAll('button,[role=button],div,span,a')]
+    .filter(e=>/^show more$/i.test((e.innerText||'').trim()))
+    .map(e=>[e, e.getBoundingClientRect().top + window.scrollY]).filter(x=>x[1] > lb-5)
+    .sort((a,b)=>a[1]-b[1])[0];
+  if(!b) return JSON.stringify({ok:0, n:c.length});
+  b[0].scrollIntoView({block:'center'}); const r=b[0].getBoundingClientRect();
+  return JSON.stringify({ok:1, x:r.left+r.width/2, y:r.top+r.height/2, n:c.length});
+})()"""
+
+_TRIPCOM_CITY_CACHE = {}
+
+
+def _tripcom_city_id(city, cdp):
+    """Resolve Trip.com's numeric city id via getHotelKeywords (runs in a trip.com tab).
+    Picks the first keyword whose tripType is CT (a city), else None."""
+    ck = city.strip().lower()
+    if ck in _TRIPCOM_CITY_CACHE:
+        return _TRIPCOM_CITY_CACHE[ck]          # (cid, (lat, lon) | None)
+    q = city.split(",")[0].strip()          # "Wuhan, Hubei, China" -> "Wuhan"
+    body = {"queryInfo": {"keyword": q, "actionType": "destination"},
+            "head": {"platform": "PC", "cver": "0", "bu": "IBU", "group": "trip",
+                     "locale": "en-XX", "currency": "USD", "isSSR": False}}
+    hdr = {"content-type": "application/json", "accept": "application/json",
+           "currency": "USD", "locale": "en-XX"}  # city-id lookup only: no prices read here
+    js = ("(async()=>{try{const r=await fetch('/restapi/soa2/34951/getHotelKeywords',"
+          "{method:'POST',credentials:'include',headers:" + json.dumps(hdr) + ",body:"
+          + json.dumps(json.dumps(body)) + "});const j=await r.json();"
+          "const ks=(((j.data||{}).mainKeywordList||{}).keywords)||[];"
+          "return JSON.stringify(ks.map(k=>{const c=(k.keyword||{}).keywordContentInfo||{};"
+          "const g=(c.coordinateItemList||[]).find(x=>x.coordinateType==='NORMAL')||{};"
+          "return {id:c.keywordId,t:c.tripType,n:c.keyword,lat:+g.latitude,lon:+g.longitude,"
+          "sub:((c.displayTexts||[]).find(d=>d.key==='SUB_TITLE')||{}).value}}));}"
+          "catch(e){return '[]'}})()")
+    try:
+        r = cdp("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True})
+        cands = json.loads(r.get("result", {}).get("result", {}).get("value") or "[]")
+    except Exception:
+        cands = []
+    # prefer a city whose subtitle mentions a qualifier the caller gave ("Guangdong", "China")
+    quals = [p.strip().lower() for p in city.split(",")[1:] if p.strip()]
+    cities = [c for c in cands if c.get("t") == "CT" and c.get("id")]
+    best = None
+    for c in cities:
+        if quals and any(qq in (c.get("sub") or "").lower() for qq in quals):
+            best = c; break
+    best = best or (cities[0] if cities else None)
+    cid = best["id"] if best else None
+    centre = ((best["lat"], best["lon"]) if best and isinstance(best.get("lat"), (int, float))
+              and best.get("lat", -1) > -90 and best.get("lat") != -1 else None)
+    _TRIPCOM_CITY_CACHE[ck] = (cid, centre)
+    _dbg(f"tripcom city {city!r} -> {cid} centre {centre} (cands {cands[:3]})")
+    return cid, centre
+
+
+def _tripcom_list_filters(private_only=False, min_score=None, free_cxl=False, max_km=None):
+    f = ["17~3*17*3"]                                    # lowest price first
+    if max_km:
+        # server-side straight-line radius from Trip.com's city centre (14~<km>),
+        # verified Sep 2026: 14~5 -> every result <=3.4 km on haversine.
+        f.append(f"14~{max_km:g}*14*{max_km:g}")
+    if min_score:
+        # Trip.com rating buckets: value 10 = 9+, 9 = 8+, 8 = 7+, 7 = 6+
+        v = {9: 10, 8: 9, 7: 8, 6: 7}.get(int(min_score))
+        if v:
+            f.append(f"6~{v}*6*{v}")
+    if private_only:
+        # hotels + serviced apartments + apartments; drops hostels/homestays
+        f += ["75~TAG_495*75*495", "75~TAG_505*75*505", "75~TAG_513*75*513"]
+    if free_cxl:
+        f.append("23~10*23*10")
+    return ",".join(f)
+
+
+def _tripcom_rows(hotels, nights, currency):
+    """fetchHotelList/SSR hotel dicts -> the raw row shape _normalise() expects."""
+    rows, seen = [], set()
+    for h in hotels:
+        hi = h.get("hotelInfo") or {}
+        hid = ((hi.get("summary") or {}).get("hotelId"))
+        if not hid or hid in seen:
+            continue
+        seen.add(hid)
+        room = (h.get("roomInfo") or [{}])[0] or {}
+        pi = room.get("priceInfo") or {}
+        if pi.get("isHiddenPrice") or not pi.get("price"):
+            continue
+        # whole-stay total: exact decimal from the price layer, else the explanation text
+        total = None
+        lay = (((room.get("priceInfoLayer") or {}).get("payInfo") or {}).get("total") or {})
+        m = re.search(r"([\d,]+(?:\.\d+)?)", lay.get("content") or "")
+        if m:
+            total = float(m.group(1).replace(",", ""))
+        if total is None:
+            m = re.search(r"Total price:\s*\D*([\d,]+(?:\.\d+)?)", pi.get("priceExplanation") or "")
+            if m:
+                total = float(m.group(1).replace(",", ""))
+        if total is None:
+            total = float(pi["price"]) * max(1, nights)
+        ci = hi.get("commentInfo") or {}
+        pos = hi.get("positionInfo") or {}
+        wgs = next((c for c in (pos.get("mapCoordinate") or []) if c.get("gcoordType") == "WGS84"), {})
+        tags = [t.get("tagTitle", "") for t in ((room.get("roomTags") or {}).get("advantageTags") or [])]
+        enc = [t.get("tagTitle", "") for t in ((room.get("roomTags") or {}).get("encourageTags") or [])]
+        left = next((t for t in enc if re.search(r"only \d+ .*left", t, re.I)), "")
+        unit = " ".join(x for x in [(room.get("summary") or {}).get("physicsName") or "",
+                                    ", ".join((room.get("bedInfo") or {}).get("contentList") or [])] if x)
+        # starType 2 = Trip.com "diamond" (self-assessed/estimated, 58 of 70 rows in one test);
+        # only starType 0 is an official star class. Never print diamonds as stars.
+        hs = hi.get("hotelStar") or {}
+        star = hs.get("star") if hs.get("starType") == 0 else None
+        sub = {s.get("content"): s.get("number") for s in (ci.get("subScore") or [])}
+        rows.append({
+            "name": ((hi.get("nameInfo") or {}).get("name")) or "",
+            "price": f"{total:.2f}",
+            "score": (f"{ci.get('commentScore')}" if ci.get("commentScore") else "")
+                     + (f" | {ci.get('commenterNumber')}" if ci.get("commenterNumber") else ""),
+            "dist": "",
+            "unit": unit,
+            # positionDescs[0] is often "6.3 km from city center" -- skip it for the area column
+            "addr": ", ".join([d for d in (pos.get("positionDescs") or []) if " km from " not in d]
+                              or (pos.get("zoneNames") or [])) + ",",
+            "taxes": "includes taxes" if "incl. taxes" in (pi.get("priceExplanation") or "") else "",
+            "star": str(int(star)) if isinstance(star, (int, float)) and star else "",
+            "beach": "",
+            "left": left,
+            "cancel": any(re.search(r"free cancel", t, re.I) for t in tags),
+            "prepay": any(re.search(r"pay at (hotel|property)", t, re.I) for t in tags),
+            "newbadge": False,
+            "href": (f"https://www.trip.com/hotels/detail/?hotelId={hid}"
+                     f"&checkIn={{ci}}&checkOut={{co}}&adult={{ad}}&crn={{rm}}&curr={currency}"),
+            "_lat": float(wgs["latitude"]) if wgs.get("latitude") else None,
+            "_lon": float(wgs["longitude"]) if wgs.get("longitude") else None,
+            "_position": pos.get("positionDesc"),
+            "_category": ((hi.get("hotelCategory") or {}).get("categoryName")),
+            "_subscores": sub or None,
+            "_hi_china": any(t.get("tagTitle") == "Hi China!" for t in
+                             ((hi.get("hotelTags") or {}).get("inboundTags") or [])),
+            "_room_name": (room.get("summary") or {}).get("physicsName"),
+            "_price_nightly": pi.get("price"),
+            "_tags": tags[:4],
+        })
+    return rows
+
+
+def _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children, nights,
+                    port, private_only=False, min_score=None, max_pages=8, max_km=None):
+    """Drive trip.com list page in the CDP tab; returns (rows, err, url). Never raises."""
+    s = tab = None
+    url = ""
+    try:
+        tab, _c = _open_or_reuse_tab(port)
+        time.sleep(1)
+        page = next((t for t in json.load(urllib.request.urlopen(
+            f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
+        s = _ws(page, port); cdp = _mk(s)
+        cdp("Page.enable", {})
+        cdp("Page.addScriptToEvaluateOnNewDocument", {"source": _TRIPCOM_HOOK})
+        cdp("Page.navigate", {"url": f"https://www.trip.com/hotels/?locale={_locale()}&curr={currency}"})
+        time.sleep(7)
+        cid, centre = _tripcom_city_id(city, cdp)
+        if not cid:
+            return [], f"could not resolve Trip.com city id for {city!r}", ""
+        lf = _tripcom_list_filters(private_only, min_score, max_km=max_km)
+        url = (f"https://www.trip.com/hotels/list?city={cid}&checkin={checkin}&checkout={checkout}"
+               f"&adult={adults}&crn={rooms}&children={children}&curr={currency}&locale={_locale()}"
+               f"&listFilters={lf}")
+        cdp("Page.navigate", {"url": url})
+        # wait for the SSR payload
+        ssr = None
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            time.sleep(3)
+            r = cdp("Runtime.evaluate", {"expression": (
+                "(()=>{try{const d=window.__NEXT_DATA__.props.pageProps.initListData;"
+                "return JSON.stringify({h:d.hotelList||[],c:(d.hotelListAddtionInfo||{}).hotelTotalCount,"
+                "city:((((d.hotelList||[])[0]||{}).hotelInfo||{}).positionInfo||{}).cityId})}"
+                "catch(e){return ''}})()"), "returnByValue": True})
+            v = r.get("result", {}).get("result", {}).get("value") or ""
+            if v:
+                ssr = json.loads(v)
+                break
+        if ssr is None:
+            return [], "Trip.com list page never rendered __NEXT_DATA__ (bot wall or layout change)", url
+        if ssr.get("city") and int(ssr["city"]) != int(cid):
+            return [], f"Trip.com returned city {ssr['city']} for requested {cid} -- refusing to mislabel", url
+        # scroll pages 2-3, then click the real "Show more" for the rest
+        pages = 1
+        for _ in range(max_pages + 2):
+            if pages >= max_pages:
+                break
+            cdp("Runtime.evaluate", {"expression": "window.scrollTo(0,document.body.scrollHeight)"})
+            time.sleep(2)
+            b = json.loads(cdp("Runtime.evaluate", {"expression": _TRIPCOM_MORE_JS,
+                                                    "returnByValue": True})["result"]["result"]["value"])
+            if b.get("ok"):
+                time.sleep(0.8)
+                b2 = json.loads(cdp("Runtime.evaluate", {"expression": _TRIPCOM_MORE_JS,
+                                                         "returnByValue": True})["result"]["result"]["value"])
+                b = b2 if b2.get("ok") else b
+                for t in ("mousePressed", "mouseReleased"):
+                    cdp("Input.dispatchMouseEvent", {"type": t, "x": b["x"], "y": b["y"],
+                                                     "button": "left", "clickCount": 1})
+                time.sleep(2.5)
+            n = json.loads(cdp("Runtime.evaluate", {"expression": "JSON.stringify((window.__tcl||[]).length)",
+                                                    "returnByValue": True})["result"]["result"]["value"])
+            pages = 1 + n
+        r = cdp("Runtime.evaluate", {"expression": "JSON.stringify(window.__tcl||[])", "returnByValue": True})
+        extra = []
+        for raw in json.loads(r["result"]["result"]["value"] or "[]"):
+            try:
+                extra += ((json.loads(raw).get("data") or {}).get("hotelList") or [])
+            except Exception:
+                pass
+        hotels = (ssr.get("h") or []) + extra
+        rows = _tripcom_rows(hotels, nights, currency)
+        if not centre:                      # fall back to the median of returned coords
+            la = sorted(r["_lat"] for r in rows if r.get("_lat"))
+            lo = sorted(r["_lon"] for r in rows if r.get("_lon"))
+            centre = (la[len(la) // 2], lo[len(lo) // 2]) if la and lo else None
+        for row in rows:
+            row["href"] = row["href"].format(ci=checkin, co=checkout, ad=adults, rm=rooms)
+            if centre and row.get("_lat") is not None:
+                d = _haversine_km(centre[0], centre[1], row["_lat"], row["_lon"])
+                if d is not None:
+                    row["dist"] = f"{d:.1f} km from centre"
+        rows = _normalise(rows, "tripcom", city, nights, currency)
+        _dbg(f"tripcom: {len(hotels)} raw hotels over {pages} pages, total listed {ssr.get('c')}")
+        try:
+            cdp("Page.navigate", {"url": _REUSE_URL_TAG})
+        except Exception:
+            pass
+        return rows, None, url
+    except Exception as e:
+        return [], f"{type(e).__name__}: {e}", url
+    finally:
+        if s:
+            s.close()
+            if tab:
+                _close_tab(tab["id"], port)
+
+
+_AGODA_CITY_CACHE = {}
+
+
+def _agoda_city_id(city, port, cdp=None):
+    """Resolve Agoda's numeric city id via their own autocomplete endpoint.
+
+    Agoda's /search page HARD-REQUIRES a numeric ?city=<id>. A free-text
+    ?text=<name> silently 302s to the homepage (this cost a debugging cycle:
+    the page looked 'empty' when in fact the search never ran). The endpoint
+    must be called from an agoda.com origin, so it runs inside the CDP tab.
+    Returns the id with the most properties, or None.
+    """
+    ck = city.strip().lower()
+    if ck in _AGODA_CITY_CACHE:
+        return _AGODA_CITY_CACHE[ck]
+
+    own_tab = cdp is None
+    s = tab = None
+    try:
+        if own_tab:
+            tab, _c = _open_or_reuse_tab(port)
+            time.sleep(1)
+            page = next((t for t in json.load(urllib.request.urlopen(
+                f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
+            s = _ws(page, port); cdp = _mk(s)
+            cdp("Page.navigate", {"url": "https://www.agoda.com/"}); time.sleep(9)
+        js = ("(async()=>{try{const r=await fetch('/api/cronos/search/GetUnifiedSuggestResult"
+              "/3/1/1/0/en-us/?searchText=" + urllib.parse.quote(city) + "&origin=" + _origin() + "',"
+              "{headers:{accept:'application/json'}});const j=await r.json();"
+              "return JSON.stringify((j.ViewModelList||[]).map(v=>({c:v.CityId,h:v.NoOfHotels})));}"
+              "catch(e){return '[]'}})()")
+        r = cdp("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True})
+        cands = json.loads(r.get("result", {}).get("result", {}).get("value") or "[]")
+        best = max((c for c in cands if c.get("c")), key=lambda c: c.get("h") or 0, default=None)
+        cid = best["c"] if best else None
+    except Exception:
+        cid = None
+    finally:
+        if own_tab and s:
+            s.close()
+            if tab:
+                _close_tab(tab["id"], port)
+    _AGODA_CITY_CACHE[ck] = cid
+    return cid
+
+
+def _agoda_url(city, checkin, checkout, currency, adults, rooms, children, nflt, city_id=None):
+    # Agoda ignores Booking's nflt tokens; private-only is applied post-hoc by the
+    # shared _room_type() classifier so the filter still holds across merchants.
+    y1, m1, d1 = map(int, checkin.split("-"))
+    y2, m2, d2 = map(int, checkout.split("-"))
+    from datetime import date as _d
+    los = max(1, (_d(y2, m2, d2) - _d(y1, m1, d1)).days)
+    base = (f"https://www.agoda.com/search?checkIn={checkin}&los={los}"
+            f"&adults={adults}&rooms={rooms}&children={children}"
+            f"&currency={currency}&sort=Recommended")
+    # numeric city id is MANDATORY — free text redirects to the homepage
+    return base + (f"&city={city_id}" if city_id else f"&text={urllib.parse.quote(city)}")
+
+
+# merchant registry: name -> url builder, scrape JS, scroll depths, settle seconds,
+# ready_js (JS expr counting rendered cards — polled so we don't sleep blindly)
+MERCHANTS = {
+    "booking": {"url": _booking_url, "scrape": SCRAPE,
+                "scrolls": (1200, 2800, 4200, 5600), "settle": 10,
+                "ready_js": "document.querySelectorAll('[data-testid=\"property-card\"]').length",
+                "max_wait": 40},
+    "agoda":   {"url": _agoda_url,   "scrape": AGODA_SCRAPE,
+                "scrolls": (1000, 2200, 3400, 4600, 5800), "settle": 14,
+                "ready_js": "document.querySelectorAll('li.PropertyCard,[data-selenium=\"hotel-item\"]').length",
+                "max_wait": 60},
+    # Trip.com is driven by _tripcom_scrape() (SSR payload + hooked fetchHotelList
+    # pages), not the generic DOM path -- see the adapter block above.
+    "tripcom": {"url": None, "scrape": None, "scrolls": (), "settle": 0,
+                "ready_js": None, "max_wait": 60},
+}
+
+# What --merchants all expands to. Order = display tiebreak only.
+ALL_MERCHANTS = ("booking", "agoda", "tripcom")
+
+
+def _num(t):
+    m = re.search(r"([\d,]+)", t or "")
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def _km(t):
+    m = re.search(r"([\d.]+)\s*km", t or "")
+    return float(m.group(1)) if m else None
+
+
+def _score(t):
+    """Guest score 0-10. Must never fall through to the review COUNT — a card with
+    no score but "13,266 reviews" was being reported as a 13.0 rating."""
+    t = t or ""
+    # take the number before the "| N reviews" tail, if any
+    head = t.split("|")[0] if "|" in t else t
+    m = re.search(r"\b(10(?:\.0)?|\d(?:\.\d)?)\b", head)
+    if not m:
+        return None
+    v = float(m.group(1))
+    return v if 0.0 <= v <= 10.0 else None
+
+
+def _review_count(t):
+    # "Scored 8.4 | 8.4 | Very Good | 172 reviews" -> 172
+    m = re.search(r"([\d,]+)\s+review", t or "")
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def _neighborhood(addr):
+    # "Baixa, Lisbon" -> "Baixa"; "Lisbon" -> "" (no specific area)
+    if not addr:
+        return ""
+    parts = [p.strip() for p in addr.split(",")]
+    return parts[0] if len(parts) > 1 else ""
+
+
+def _bed_config(unit):
+    # pull "1 queen bed" / "1 bunk bed" / "2 twin beds" / "8-Bed Dormitory"
+    m = re.search(r"(\d+\s*(?:bunk|twin|queen|king|single|double|sofa|full)\s*beds?)", unit or "", re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"(\d+-Bed\s+\w*\s*Dormitory)", unit or "", re.I)
+    return m.group(1) if m else ""
+
+
+def _room_type(unit):
+    if DORM.search(unit or ""):
+        return "dorm"
+    if PRIV.search(unit or ""):
+        return "private"
+    return "?"
+
+
+# ---------------------------------------------------------------------------
+# Landmark distance (#: how far is each hotel from a custom place, e.g. a
+# venue). Booking SEARCH CARDS do not expose coordinates, but each
+# property PAGE does. We geocode the landmark once (Nominatim), pull each
+# hotel's coords off its property page (cached forever by URL — a hotel never
+# moves), then route walking via OSRM. All free, no API key, same stack the
+# free OpenStreetMap services.
+# ---------------------------------------------------------------------------
+_UA = "free-travel-pricing/1.0 (hotel_verify landmark distance)"
+
+
+def _http_json(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def _geocode(query, cache_ttl=2592000):
+    """Geocode a place name -> (lat, lon) via OpenStreetMap Nominatim. Cached 30d."""
+    try:
+        from _common import cache_get, cache_set
+    except ImportError:
+        import os as _os
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from _common import cache_get, cache_set
+    key = ("geocode", query)
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return tuple(hit) if hit else None
+    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
+        {"q": query, "format": "json", "limit": 1})
+    try:
+        time.sleep(1)  # Nominatim ToS: max 1 req/s
+        data = _http_json(url)
+        if data:
+            coord = (float(data[0]["lat"]), float(data[0]["lon"]))
+            cache_set(key, list(coord))
+            return coord
+    except Exception:
+        pass
+    cache_set(key, [])
+    return None
+
+
+def _walk_route(lat1, lon1, lat2, lon2):
+    """Walking distance (m) + duration (min) via OSRM foot profile. Falls back to
+    straight-line * 1.3 if OSRM is unreachable."""
+    import math
+    try:
+        # routed-foot, NOT router.project-osrm.org: that demo server only runs the car
+        # profile and silently ignores /foot/ (car routes use freeways/one-ways).
+        url = (f"https://routing.openstreetmap.de/routed-foot/route/v1/foot/"
+               f"{lon1},{lat1};{lon2},{lat2}?overview=false")
+        r = _http_json(url, timeout=10)
+        rt = r["routes"][0]
+        return round(rt["distance"]), round(rt["duration"] / 60.0)
+    except Exception:
+        # haversine fallback, inflate ~1.3x for street routing, 80 m/min
+        R = 6371000
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp = math.radians(lat2 - lat1); dl = math.radians(lon2 - lon1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        d = R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)) * 1.3
+        return round(d), round(d / 80.0)
+
+
+_COORD_JS = r"""
+(function(){
+  // Booking property pages expose coords several ways; try them in order.
+  var el=document.querySelector('[data-atlas-latlng]');
+  if(el){var v=el.getAttribute('data-atlas-latlng'); if(/[-0-9.]+,[-0-9.]+/.test(v)) return v;}
+  var html=document.documentElement.innerHTML;
+  var m=html.match(/"latitude":\s*([-0-9.]+)\s*,\s*"longitude":\s*([-0-9.]+)/);
+  if(m) return m[1]+","+m[2];
+  m=html.match(/b_map_center_latitude\s*[=:]\s*([-0-9.]+)[\s\S]{0,60}?b_map_center_longitude\s*[=:]\s*([-0-9.]+)/);
+  if(m) return m[1]+","+m[2];
+  // any maps link with center/ll/lat-lon
+  var a=document.querySelector('a[href*="maps.google"], a[href*="/maps"]');
+  if(a){var mm=a.href.match(/([-0-9.]{4,}),([-0-9.]{4,})/); if(mm) return mm[1]+","+mm[2];}
+  return "";
+})()
+"""
+
+
+def _hotel_coords(url, cdp, cache_ttl=2592000):
+    """Open a hotel's property page on the reused CDP tab and extract its
+    (lat, lon). Cached 30d by URL (a hotel never moves)."""
+    if not url:
+        return None
+    try:
+        from _common import cache_get, cache_set
+    except ImportError:
+        import os as _os
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from _common import cache_get, cache_set
+    key = ("hotel_coords", url)
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return tuple(hit) if hit else None
+    try:
+        cdp("Page.navigate", {"url": url}); time.sleep(6)
+        r = cdp("Runtime.evaluate", {"expression": _COORD_JS, "returnByValue": True})
+        val = (r.get("result", {}).get("result", {}).get("value") or "").strip()
+        if "," in val:
+            lat, lon = [float(x) for x in val.split(",")[:2]]
+            cache_set(key, [lat, lon])
+            return (lat, lon)
+    except Exception:
+        pass
+    cache_set(key, [])
+    return None
+
+
+# Check-in window off a Booking property page. Booking's "24-hour front desk" facility tag has
+# contradicted the page's own Check-in field (one US motel, Sep 2026), so the field decides.
+_CHECKIN_JS = r"""(()=>{const L=document.body.innerText.split("\n").map(s=>s.trim()).filter(Boolean);
+const i=L.findIndex(s=>/^Check-?in$/i.test(s));
+return JSON.stringify({window:i>=0?L[i+1]:null,
+ desk24:L.some(s=>/24-hour front desk|24 hour front desk|reception is available 24/i.test(s))});})()"""
+
+
+def _checkin_info(url, cdp, cache_ttl=604800):
+    """{'window': 'From 15:00 to 00:00', 'desk24': bool} for a Booking property page, cached 7d."""
+    try:
+        from _common import cache_get, cache_set
+    except ImportError:
+        import os as _os
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from _common import cache_get, cache_set
+    key = ("checkin_window", url)
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return hit or None
+    info = None
+    try:
+        cdp("Page.navigate", {"url": url}); time.sleep(6)
+        r = cdp("Runtime.evaluate", {"expression": _CHECKIN_JS, "returnByValue": True})
+        info = json.loads(r.get("result", {}).get("result", {}).get("value") or "null")
+    except Exception:
+        pass
+    if info and info.get("window"):
+        cache_set(key, info)       # only cache a real read; a failed load retries next run
+        return info
+    return None
+
+
+def _lockout(window, arrive):
+    """'OK' | 'LOCKOUT' | '?': landing time `arrive` (HH:MM) vs a check-in window string."""
+    if not window:
+        return "?"
+    if re.search(r"24 hours|anytime", window, re.I):
+        return "OK"
+    ts = []
+    for h, m, ap in re.findall(r"(\d{1,2})(?::(\d{2}))?\s*([AaPp]\.?[Mm]\.?)?", window):
+        if not (m or ap):
+            continue
+        h = int(h) % 12 + (12 if ap[:1].lower() == "p" else 0) if ap else int(h)
+        ts.append(h * 60 + int(m or 0))
+    if not ts:
+        return "?"
+    if len(ts) == 1:
+        return "OK"                # "From 15:00": no stated end
+    start, end = ts[0], ts[1]
+    if end <= start:
+        end += 1440                # "15:00 to 00:00" / window runs past midnight
+    hh, mm = map(int, arrive.split(":"))
+    # note: flat +60 min landing->property; pass a later --arrive when the transfer is longer
+    t = hh * 60 + mm + 60
+    if hh < 6:
+        t += 1440                  # small-hours landing = after the previous evening's window
+    return "LOCKOUT" if t > end else "OK"
+
+
+def _dated_url(h, res, adults, rooms, children):
+    """Booking property links carry no dates (scraper strips the query); add them back."""
+    u = h.get("url") or ""
+    if h.get("merchant") == "booking" and u and "?" not in u:
+        u += "?" + urllib.parse.urlencode({
+            "checkin": res["checkin"], "checkout": res["checkout"], "group_adults": adults,
+            "no_rooms": rooms, "group_children": children, "selected_currency": res["currency"]})
+    return u
+
+
+def _map_url(h, city):
+    q = (f"{h['lat']},{h['lon']}" if h.get("lat") is not None and h.get("lon") is not None
+         else f"{h['name']}, {city}")
+    return "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(q)
+
+
+# Booking nflt filter codes (convenience aliases -> Booking's own tokens).
+# review_score: 70=7+,80=8+,90=9+ ; class=star rating ; hotelfacility/mealplan codes.
+_AMENITY_NFLT = {
+    "wifi": "hotelfacility=107",
+    "parking": "hotelfacility=2",
+    "pool": "hotelfacility=433",
+    "aircon": "hotelfacility=17",
+    "breakfast": "mealplan=1",
+    "gym": "hotelfacility=11",
+    "spa": "hotelfacility=54",
+    "petfriendly": "hotelfacility=4",
+    "familyrooms": "hotelfacility=28",
+}
+
+
+def _build_nflt(private_only=False, min_score=None, stars=None, amenities=None, extra=None):
+    """Assemble Booking's nflt= filter string from convenience args.
+    min_score: 7/8/9 (maps to review_score 70/80/90). stars: list of ints.
+    amenities: list of aliases from _AMENITY_NFLT. extra: raw nflt tokens passthrough."""
+    toks = []
+    if private_only:
+        toks += ["privacy_type=3", "privacy_type=4"]
+    if min_score:
+        toks.append(f"review_score={int(min_score) * 10}")
+    if stars:
+        toks += [f"class={int(s)}" for s in stars]
+    if amenities:
+        for a in amenities:
+            tok = _AMENITY_NFLT.get(a.strip().lower())
+            if tok:
+                toks.append(tok)
+    if extra:
+        toks += [t for t in extra.split(";") if t]
+    if not toks:
+        return ""
+    return "&nflt=" + urllib.parse.quote(";".join(toks), safe="=")
+
+
+_NOISE_WORDS = {
+    "hotel", "hostel", "apartment", "apartments", "apart", "inn", "resort",
+    "guesthouse", "guest", "house", "the", "by", "at", "of", "and",
+    "international", "airport", "branch", "select", "premium", "express",
+    "boutique", "suites", "suite", "residence", "residences", "lodge", "motel",
+}
+
+
+def _norm_name(n, city=None):
+    """Normalise a property name into an order-independent token set key, so the
+    same hotel matches across merchants that name it differently, e.g.
+    'Lisbon Airport Star Inn' vs 'Star Inn Lisbon Airport'.
+    """
+    n = (n or "").lower()
+    n = re.sub(r"[''`’]", "", n)
+    # normalise digit-word joins: "7days" -> "7 days"
+    n = re.sub(r"(\d)([a-z])", r"\1 \2", n)
+    n = re.sub(r"[^a-z0-9]+", " ", n)
+    toks = [t for t in n.split() if t and t not in _NOISE_WORDS]
+    if city:
+        # drop the city name itself — one merchant prefixes it, the other doesn't
+        ctoks = {c for c in re.sub(r"[^a-z0-9]+", " ", city.lower()).split()}
+        toks = [t for t in toks if t not in ctoks] or toks
+    # order-independent: sort and dedupe
+    return " ".join(sorted(set(toks)))
+
+
+def _dbg(msg):
+    """Diagnostics to stderr only, so JSON stdout stays machine-readable."""
+    if os.environ.get("HV_DEBUG"):
+        sys.stderr.write(f"[hotel_verify] {msg}\n")
+
+
+def _normalise(raw, merchant, city, nights, currency=None):
+    """Turn merchant-shaped dicts into the canonical row schema.
+
+    Shared by the DOM scrapers and the Agoda GraphQL adapter so both paths
+    produce identical rows and downstream code stays merchant-agnostic.
+    """
+    out = []
+    for h in raw:
+        tot = _num(h.get("price"))
+        if not tot or tot < 10:
+            continue
+        score_txt = h.get("score", "")
+        rc = _review_count(score_txt)
+        row = {
+            "merchant": merchant,
+            "name": h["name"],
+            "match_key": _norm_name(h["name"], city),
+            "total": tot,
+            "per_night": round(tot / nights),
+            "room_type": _room_type(h.get("unit")),
+            "bed_config": _bed_config(h.get("unit")),
+            "unit": h.get("unit", ""),
+            "score": _score(score_txt),
+            "review_count": rc,
+            "trusted": (rc or 0) >= 20,
+            "star_class": int(h["star"]) if h.get("star") else None,
+            "neighborhood": _neighborhood(h.get("addr", "")),
+            "km_from_centre": _km(h.get("dist")),
+            "km_from_beach": _km(h.get("beach")),
+            "free_cancellation": bool(h.get("cancel")),
+            "pay_at_property": bool(h.get("prepay")),
+            "taxes_included": "include" in (h.get("taxes", "").lower()),
+            "new_listing": bool(h.get("newbadge")),
+            "rooms_left": h.get("left", "").strip(),
+            "url": h.get("href", ""),
+            "landmark_m": None,
+            "landmark_walk_min": None,
+        }
+        # pass through every merchant-specific extra (leading-underscore keys)
+        for k, v in h.items():
+            if k.startswith("_") and v not in (None, "", [], {}):
+                row[k.lstrip("_")] = v
+        out.append(row)
+    return out
+
+
+def _scrape_merchant(merchant, city, checkin, checkout, currency, adults, rooms,
+                     children, nflt, nights, port, keep_tab, private_only=False, min_score=None,
+                     max_km=None):
+    """Drive one merchant in the CDP browser and return parsed rows (never raises)."""
+    spec = MERCHANTS[merchant]
+    kw = {}
+    if merchant == "tripcom":
+        return _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children,
+                               nights, port, private_only=private_only, min_score=min_score,
+                               max_km=max_km)
+    if merchant == "agoda":
+        cid = _agoda_city_id(city, port)
+        if not cid:
+            return [], ("could not resolve Agoda numeric city id for %r — their /search "
+                        "redirects to the homepage without it" % city), ""
+        kw["city_id"] = cid
+        # Preferred path: Agoda's own GraphQL endpoint. Richer (room size, tax-exclusive
+        # rate, availability counts) and ~3x the inventory of the rendered page.
+        # Falls back to DOM scraping if the endpoint or the template drifts.
+        graw, gerr = _agoda_graphql_rows(city, checkin, checkout, currency, adults,
+                                         rooms, children, port, cid, nights)
+        if graw:
+            gr = _normalise(graw, merchant, city, nights, currency)
+            return gr, None, f"https://www.agoda.com/graphql/search [citySearch cityId={cid}]"
+        _dbg(f"agoda graphql fell back to DOM: {gerr}")
+    url = spec["url"](city, checkin, checkout, currency, adults, rooms, children, nflt, **kw)
+    tab, created = _open_or_reuse_tab(port)
+    time.sleep(1)
+    page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+                 if t["id"] == tab["id"]), tab)
+    s = _ws(page, port); cdp = _mk(s)
+    rows, err = [], None
+    try:
+        cdp("Page.navigate", {"url": url})
+        # poll for cards instead of sleeping blindly; bail out early if the merchant
+        # bounced us somewhere else (Agoda 302s to / when the search is malformed)
+        probe = spec.get("ready_js")
+        deadline = time.time() + spec.get("max_wait", 45)
+        settled = False
+        while time.time() < deadline:
+            time.sleep(3)
+            chk = cdp("Runtime.evaluate", {
+                "expression": "JSON.stringify({n:%s,h:location.pathname})" % (probe or "0"),
+                "returnByValue": True})
+            try:
+                st = json.loads(chk["result"]["result"]["value"])
+            except Exception:
+                continue
+            if merchant == "agoda" and st.get("h") in ("/", ""):
+                err = ("redirected to homepage — search URL rejected "
+                       "(city id likely stale/invalid)")
+                break
+            if (st.get("n") or 0) > 0:
+                settled = True
+                break
+        if err:
+            raise RuntimeError(err)
+        if not settled:
+            time.sleep(spec["settle"])
+        for y in spec["scrolls"]:
+            cdp("Runtime.evaluate", {"expression": f"window.scrollTo(0,{y})"}); time.sleep(2)
+        r = cdp("Runtime.evaluate", {"expression": spec["scrape"], "returnByValue": True})
+        raw = json.loads(r.get("result", {}).get("result", {}).get("value") or "[]")
+        rows = _normalise(raw, merchant, city, nights, currency)
+        if not keep_tab:
+            try:
+                cdp("Page.navigate", {"url": _REUSE_URL_TAG})
+            except Exception:
+                pass
+    except Exception as e:                      # one dead merchant must not kill the run
+        err = f"{type(e).__name__}: {e}"
+    finally:
+        s.close()
+        if not keep_tab:
+            _close_tab(tab["id"], port)
+    return rows, err, url
+
+
+def verify(city, checkin, checkout, currency=None, private_only=False, port=None,
+           adults=1, rooms=1, children=0, min_score=None, stars=None, amenities=None,
+           nflt_extra=None, cache_ttl=3600, keep_tab=False, landmark=None, landmark_top=10,
+           merchants=("booking",), max_km=None, arrive=None, arrive_top=10):
+    try:
+        from _common import cache_get, cache_set, normalize_currency
+    except ImportError:
+        import os as _os
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from _common import cache_get, cache_set, normalize_currency
+    import settings as _S
+    currency = normalize_currency(_S.cur(currency))
+    port = _port(port)
+
+    merchants = tuple(merchants)
+    if any(m.strip().lower() == "all" for m in merchants):
+        merchants = ALL_MERCHANTS
+    merchants = tuple(m.strip().lower() for m in merchants if m.strip().lower() in MERCHANTS)
+    if not merchants:
+        raise ValueError(f"no valid merchants; choose from {sorted(MERCHANTS)} or 'all'")
+
+    key = ("hotel_verify", city, checkin, checkout, currency, private_only, adults,
+           rooms, children, min_score, tuple(stars or ()), tuple(amenities or ()), nflt_extra,
+           landmark, landmark_top, merchants, max_km, arrive, arrive_top)
+    hit = cache_get(key, ttl=cache_ttl)
+    if hit is not None:
+        return hit
+
+    # health check
+    try:
+        v = urllib.request.urlopen(f"http://localhost:{port}/json/version", timeout=4).read()
+        assert b"Browser" in v
+    except Exception as e:
+        raise RuntimeError(f"No browser answers on port {port} ({e}). Leave out --port to let "
+                           f"browser.py find or start one, or start a browser with "
+                           f"--remote-debugging-port={port}.")
+
+    nflt = _build_nflt(private_only, min_score, stars, amenities, nflt_extra)
+
+    y1, m1, d1 = map(int, checkin.split("-"))
+    y2, m2, d2 = map(int, checkout.split("-"))
+    from datetime import date
+    nights = max(1, (date(y2, m2, d2) - date(y1, m1, d1)).days)
+
+    all_rows, per_merchant, errors = [], {}, {}
+    for m in merchants:
+        rows, err, url = _scrape_merchant(m, city, checkin, checkout, currency, adults,
+                                          rooms, children, nflt, nights, port, keep_tab,
+                                          private_only=private_only, min_score=min_score,
+                                          max_km=max_km)
+        # Booking's nflt privacy tokens are a hint too (16 Dec 2026: a "1 bunk bed" DORM row came back
+        # under privacy_type=3/4), so the room-type filter runs for every merchant
+        if private_only:
+            # an untyped room ("?") at a hostel is usually a dorm bed: Agoda's cheapest Lisbon
+            # --private row (2026-12-16) was "Lisboa Central Hostel" with room_type "?"
+            rows = [r for r in rows if r["room_type"] != "dorm" and not (
+                r["room_type"] == "?" and re.search(r"hostel|backpack|capsule|pod\b",
+                                                     f"{r.get('name', '')} {r.get('_property_type') or ''}", re.I))]
+        # min-score is enforced HERE for every merchant, Booking included: Booking's nflt
+        # review_score token is only a hint (16 Dec 2026 it returned 4.0- and 1.2-rated rows
+        # under review_score=80). A row without a score fails a min-score filter.
+        if min_score:
+            rows = [r for r in rows if r["score"] is not None and r["score"] >= float(min_score)]
+        # distance cap: each merchant measures from its own "centre" (Booking: its city
+        # centre; Agoda: median of results; Trip.com: its keyword centre) -> approximate.
+        # Rows with NO distance are kept, never silently dropped.
+        if max_km is not None:
+            rows = [r for r in rows if r["km_from_centre"] is None or r["km_from_centre"] <= max_km]
+        per_merchant[m] = {"count": len(rows), "url": url,
+                           "cheapest": min((r["total"] for r in rows), default=None)}
+        if err:
+            errors[m] = err
+        all_rows += rows
+
+    # ---- cross-merchant match: group by normalised name, keep cheapest as primary ----
+    groups = {}
+    for r in all_rows:
+        groups.setdefault(r["match_key"] or r["name"].lower(), []).append(r)
+
+    hotels = []
+    for _k, g in groups.items():
+        g.sort(key=lambda x: x["total"])
+        primary = dict(g[0])
+        seen_m, g_offers = set(), []
+        for o in g:  # cheapest offer per merchant: a merchant listing the property twice is one site
+            if o["merchant"] not in seen_m:
+                seen_m.add(o["merchant"]); g_offers.append(o)
+        primary["offers"] = [{"merchant": o["merchant"], "total": o["total"],
+                              "per_night": o["per_night"], "room_type": o["room_type"],
+                              "bed_config": o["bed_config"],
+                              "free_cancellation": o["free_cancellation"],
+                              "url": o["url"]} for o in g_offers]
+        primary["merchants_seen"] = sorted({o["merchant"] for o in g})
+        primary["cross_verified"] = len(primary["merchants_seen"]) > 1
+        if len(g) > 1:
+            primary["price_spread"] = g[-1]["total"] - g[0]["total"]
+            primary["beats_next_by"] = g[1]["total"] - g[0]["total"]
+        else:
+            primary["price_spread"] = 0
+            primary["beats_next_by"] = None
+        hotels.append(primary)
+    hotels.sort(key=lambda x: x["total"])
+    rows = hotels
+
+    # --- landmark distance: geocode once, then walk-route the top-N cheapest ---
+    landmark_coord = None
+    if landmark:
+        tab, _created = _open_or_reuse_tab(port)
+        time.sleep(1)
+        page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+                     if t["id"] == tab["id"]), tab)
+        s = _ws(page, port); cdp = _mk(s)
+        try:
+            q = landmark if "," in landmark else f"{landmark}, {city}"
+            landmark_coord = _geocode(q)
+            if landmark_coord:
+                for h in rows[:max(0, landmark_top)]:
+                    # Agoda/Trip.com rows already carry WGS84 coords -> no page load
+                    hc = ((h["lat"], h["lon"]) if h.get("lat") is not None and h.get("lon") is not None
+                          else _hotel_coords(h["url"], cdp))
+                    if hc:
+                        m_, mins = _walk_route(hc[0], hc[1], landmark_coord[0], landmark_coord[1])
+                        h["landmark_m"] = m_
+                        h["landmark_walk_min"] = mins
+        finally:
+            s.close()
+            if not keep_tab:
+                _close_tab(tab["id"], port)
+
+    # --- check-in window vs landing time: read off the Booking property page of the top-N ---
+    if arrive:
+        tab, _created = _open_or_reuse_tab(port)
+        time.sleep(1)
+        page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+                     if t["id"] == tab["id"]), tab)
+        s = _ws(page, port); cdp = _mk(s)
+        try:
+            for h in rows[:max(0, arrive_top)]:
+                burl = next((o["url"] for o in h.get("offers", [])
+                             if o["merchant"] == "booking" and o["url"]), None)
+                info = _checkin_info(burl, cdp) if burl else None
+                h["checkin_window"] = (info or {}).get("window")
+                h["desk24_tag"] = bool((info or {}).get("desk24"))
+                h["lockout"] = _lockout(h["checkin_window"], arrive) if burl else "unchecked"
+        finally:
+            s.close()
+            if not keep_tab:
+                _close_tab(tab["id"], port)
+
+    result = {"city": city, "checkin": checkin, "checkout": checkout,
+              "nights": nights, "currency": currency, "count": len(rows), "hotels": rows,
+              "merchants": list(merchants), "per_merchant": per_merchant}
+    if errors:
+        result["merchant_errors"] = errors
+    if landmark:
+        result["landmark"] = landmark
+        result["landmark_coord"] = list(landmark_coord) if landmark_coord else None
+    cache_set(key, result)
+    return result
+
+
+def cleanup_tabs(port=None):
+    """Close any leftover scratch tabs from CDP scraping (Booking search pages,
+    Google Hotels entity pages, and our tagged blank). Returns count closed."""
+    try:
+        port = _port(port)
+        targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+    except Exception:
+        return 0
+    pats = ("booking.com/searchresults", "google.com/travel/hotels/entity", "#ftp-hotel-verify")
+    n = 0
+    for t in targets:
+        if t.get("type") == "page" and any(p in t.get("url", "") for p in pats):
+            _close_tab(t["id"], port)
+            n += 1
+    return n
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("city", nargs="?"); ap.add_argument("checkin", nargs="?")
+    ap.add_argument("checkout", nargs="?")
+    ap.add_argument("--currency", default=None, help="default: your settings.py currency")
+    ap.add_argument("--private", action="store_true", help="private/entire-place rooms only")
+    ap.add_argument("--adults", type=int, default=None)
+    ap.add_argument("--rooms", type=int, default=1)
+    ap.add_argument("--children", type=int, default=0)
+    ap.add_argument("--min-score", type=float, default=None,
+                    help="minimum guest review score (7, 8, or 9)")
+    ap.add_argument("--stars", default=None,
+                    help="comma-separated hotel star classes, e.g. 4,5")
+    ap.add_argument("--amenities", default=None,
+                    help="comma-separated: wifi,parking,pool,aircon,breakfast,gym,spa,petfriendly,familyrooms")
+    ap.add_argument("--nflt", default=None, help="raw Booking nflt tokens (semicolon-separated) passthrough")
+    ap.add_argument("--landmark", default=None,
+                    help="custom place (e.g. a venue or an office) to compute WALKING distance from each "
+                         "hotel, e.g. --landmark \"Rossio Square\" (city is appended automatically). "
+                         "Accepts a raw \"lat,lon\" too.")
+    ap.add_argument("--landmark-top", type=int, default=10,
+                    help="how many of the cheapest hotels to compute landmark walk-distance for "
+                         "(default 10; each costs ~6s of page load)")
+    ap.add_argument("--port", type=int, default=None,
+                    help="browser debugging port (default: browser.py finds or starts one)")
+    ap.add_argument("--merchants", default="all",
+                    help="comma-separated merchants to verify against: "
+                         + ",".join(sorted(MERCHANTS)) + ", or 'all' (default: all = "
+                         + "+".join(ALL_MERCHANTS) + "). "
+                         "Multiple merchants are cross-matched by property name so you "
+                         "can compare like-for-like and see the true cheapest seller. "
+                         "Use --merchants booking for the old fast single-site run.")
+    ap.add_argument("--top", type=int, default=25, help="rows to print (default 25)")
+    ap.add_argument("--max-km", type=float, default=None,
+                    help="drop properties farther than N km from the city centre (all merchants; "
+                         "rows with unknown distance are kept)")
+    ap.add_argument("--arrive", default=None, metavar="HH:MM",
+                    help="landing time on check-in day: reads each top property's Booking check-in "
+                         "window and flags LOCKOUT when landing+60min is past it")
+    ap.add_argument("--arrive-top", type=int, default=10,
+                    help="how many of the cheapest properties to check for --arrive (~6s each)")
+    ap.add_argument("--json", action="store_true", help="raw JSON output")
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--cleanup", action="store_true",
+                    help="close leftover CDP scratch tabs and exit")
+    import settings as _S
+    a = _S.fill_party(ap.parse_args(argv))
+    if a.cleanup:
+        print(f"closed {cleanup_tabs(a.port)} leftover scratch tab(s)")
+        return 0
+    if not (a.city and a.checkin and a.checkout):
+        ap.error("city, checkin, checkout are required (unless --cleanup)")
+
+    merch = tuple(x.strip().lower() for x in a.merchants.split(",") if x.strip())
+    if "all" in merch:
+        merch = ALL_MERCHANTS
+    bad = [m for m in merch if m not in MERCHANTS]
+    if bad:
+        ap.error(f"unknown merchant(s): {','.join(bad)}. choose from {sorted(MERCHANTS)}")
+
+    if a.arrive and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", a.arrive):
+        ap.error("--arrive must be HH:MM (24h), e.g. 23:14")
+    stars = [int(x) for x in a.stars.split(",")] if a.stars else None
+    amenities = [x for x in a.amenities.split(",")] if a.amenities else None
+    res = verify(a.city, a.checkin, a.checkout, a.currency, a.private, a.port,
+                 adults=a.adults, rooms=a.rooms, children=a.children,
+                 min_score=a.min_score, stars=stars, amenities=amenities,
+                 nflt_extra=a.nflt, cache_ttl=0 if a.no_cache else 3600,
+                 landmark=a.landmark, landmark_top=a.landmark_top,
+                 merchants=merch, max_km=a.max_km, arrive=a.arrive, arrive_top=a.arrive_top)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False)); return 0
+    filt = []
+    if a.private: filt.append("private-only")
+    if a.min_score: filt.append(f"score≥{a.min_score}")
+    if stars: filt.append(f"{a.stars}★")
+    if amenities: filt.append("+".join(amenities))
+    fstr = f"  [filters: {', '.join(filt)}]" if filt else ""
+    src = " + ".join(m.capitalize() for m in res.get("merchants", ["booking"]))
+    print(f"=== {res['city']}  {res['checkin']} -> {res['checkout']}  "
+          f"({res['nights']} nights, {res['currency']}) — LIVE {src}, dated+verified ==={fstr}")
+    pm = res.get("per_merchant", {})
+    if len(pm) > 1 or res.get("merchant_errors"):
+        bits = []
+        for m, info in pm.items():
+            c = info.get("cheapest")
+            bits.append(f"{m}: {info['count']} props" + (f", from {c}" if c else ", NO RESULTS"))
+        print("   sources — " + " | ".join(bits))
+    for m, e in (res.get("merchant_errors") or {}).items():
+        print(f"   ⚠️  {m} FAILED: {e}")
+    if a.landmark:
+        lc = res.get("landmark_coord")
+        loc = f" @ {lc[0]:.4f},{lc[1]:.4f}" if lc else " (could not geocode!)"
+        print(f"📍 walking distance to: {a.landmark}{loc}")
+    print(f"{res['count']} available properties\n")
+    for h in res["hotels"][:a.top]:
+        tag = {"dorm": "DORM", "private": "PRIV", "?": "?   "}[h["room_type"]]
+        sc = f"{h['score']:.1f}" if h["score"] else "-"
+        rc = h["review_count"]
+        rc_s = (f"{rc}" if rc else "0").rjust(4)
+        km = f"{h['km_from_centre']:.1f}km" if h["km_from_centre"] is not None else "  -  "
+        stars = ("★" * h["star_class"]) if h["star_class"] else ""
+        # optional landmark walk column
+        lm = ""
+        if a.landmark:
+            if h["landmark_m"] is not None:
+                lm = f" | 🎯{h['landmark_m']/1000:.1f}km/{h['landmark_walk_min']}min"
+            else:
+                lm = " | 🎯  -  "
+        # flags row: cancellation / pay-at-property / trust / scarcity
+        flags = []
+        if h["free_cancellation"]: flags.append("✓cxl")
+        if h["pay_at_property"]:  flags.append("payProp")
+        if not h["trusted"]:       flags.append("⚠fewRev")
+        if h["new_listing"]:       flags.append("⚠new")
+        if h["rooms_left"]:        flags.append("⏳" + h["rooms_left"].replace(" at this price", ""))
+        lk = h.get("lockout")
+        if lk == "LOCKOUT":
+            flags.append(f"🔒LOCKOUT check-in {h['checkin_window']}"
+                         + (" (page also tags a 24h desk: ask the property)" if h.get("desk24_tag") else ""))
+        elif lk == "OK":        flags.append(f"✓check-in {h['checkin_window']}")
+        elif lk == "?":         flags.append("?check-in window unreadable")
+        elif lk == "unchecked": flags.append("?check-in not checked (not on Booking)")
+        nb = h["neighborhood"] or "—"
+        win = ""
+        if len(res.get("merchants", [])) > 1:
+            win = f" @{h['merchant']}"
+            if h.get("cross_verified") and h.get("beats_next_by"):
+                win += f" (−{h['beats_next_by']} vs next)"
+        print(f"  {res['currency']} {h['total']:<6} ({h['per_night']:>4}/nt) | {tag} | "
+              f"{sc:>4}({rc_s}) | {km:>7} | {nb[:18]:<18} | {h['name'][:30]:<30} {stars}{lm}{win}")
+        if flags:
+            print(f"           {h['bed_config'] or h['room_type']:<22} {' · '.join(flags)}")
+        print(f"           book: {_dated_url(h, res, a.adults, a.rooms, a.children)}")
+        print(f"           map:  {_map_url(h, res['city'])}")
+        # show every merchant's price for this property when more than one sells it
+        if len(h.get("offers", [])) > 1:
+            for o in h["offers"][1:]:
+                print(f"           ↳ {o['merchant']:<10} {res['currency']} {o['total']:<6}"
+                      f" ({o['per_night']}/nt) {o['room_type']}"
+                      f"{' ✓cxl' if o['free_cancellation'] else ''}")
+    legend = ("\nlegend: score(reviews) · ✓cxl=free cancellation · payProp=pay at property · "
+              "⚠fewRev=<20 reviews · ⚠new=no track record · ⏳=rooms left")
+    if len(res.get("merchants", [])) > 1:
+        legend += ("\n        @merchant=cheapest seller · ↳=same property at another merchant · "
+                   "properties on 1 merchant only are NOT cross-verified")
+    if a.landmark:
+        legend += " · 🎯=walking dist/time to landmark"
+    print(legend)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

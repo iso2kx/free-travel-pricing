@@ -1,0 +1,109 @@
+#!/usr/bin/env python
+"""fare_watch.py - record one fresh fare check per run, safely (for crons).
+
+Rules (adapted 2026-12-11 from the fare-watch skill in
+github.com/mtnrabi/travel-agent-skills, by FlightPowers):
+  1. Never use a cached fare: every run asks Google live (cache_ttl=0).
+  2. Never record a degraded check as a data point. Only status "ok" rows go
+     into the history. "fault" (Google error), "partial" (Google's thin
+     fallback page) and "empty" (no rows, not verified) are reported, not saved.
+  3. Alert on the recorded history only, so one bad check cannot fake a drop.
+
+History: one JSON line per ok check in
+  ~/.local/share/free-travel-pricing/fare_watch/<DEP>-<ARR>-<DATE>[-<RET>].jsonl  (or --file)
+
+CLI:
+    python fare_watch.py JFK LHR 2027-03-10 --currency USD --below 280
+    python fare_watch.py JFK LHR 2027-03-10 2027-03-17 --nonstop
+Prints ONE status line; exit 0 = ok, 3 = alert (below target or new low),
+2 = fault/partial/empty (not recorded; retry next tick, do not alert).
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from settings import cur as _cur  # noqa: E402
+from _common import fix_path, normalize_currency, SearchBackendError  # noqa: E402
+
+fix_path()
+
+from flight_prices import fares  # noqa: E402
+
+STATE_DIR = os.environ.get("FTP_STATE_DIR") or os.path.join(
+    os.path.expanduser("~"), ".local", "share", "free-travel-pricing", "fare_watch")
+
+
+def check(dep, arr, date, ret=None, *, currency=None, stops=None, max_hours=None):
+    """Return {"status": ok|partial|empty|fault, "price", "flights", "rows", "error"}."""
+    currency = _cur(currency)
+    try:
+        rows = fares(dep, arr, date, ret=ret, currency=currency, stops=stops,
+                     max_hours=max_hours, cache_ttl=0)
+    except SearchBackendError as e:
+        return {"status": "fault", "error": str(e)[:200]}
+    except Exception as e:
+        return {"status": "fault", "error": f"{type(e).__name__}: {e}"[:200]}
+    if not rows:
+        return {"status": "empty", "error": "no rows (not verified empty; run scan_legs.py)"}
+    top = rows[0]
+    fl = (top.get("flight_numbers") or (top.get("outbound") or {}).get("flight_numbers") or [])
+    status = "partial" if top.get("source") == "page" else "ok"
+    return {"status": status, "price": float(top["price"]), "flights": fl, "rows": len(rows),
+            "link": top.get("flight_url") or top.get("book_url")}
+
+
+def history(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(description="One safe fare check; records only clean results.")
+    ap.add_argument("dep"); ap.add_argument("arr"); ap.add_argument("date")
+    ap.add_argument("ret", nargs="?", default=None)
+    ap.add_argument("--currency", default=None, help="default: your settings (settings.py)")
+    ap.add_argument("--nonstop", action="store_true"); ap.add_argument("--max-hours", type=int)
+    ap.add_argument("--below", type=float, help="alert when the fare is at or below this")
+    ap.add_argument("--file", help="history file (default under ~/.local/share/free-travel-pricing/fare_watch/)")
+    a = ap.parse_args(argv)
+    cur = normalize_currency(a.currency)
+    name = "-".join(x for x in (a.dep.upper(), a.arr.upper(), a.date, a.ret) if x) + ".jsonl"
+    path = a.file or os.path.join(STATE_DIR, name)
+    r = check(a.dep, a.arr, a.date, a.ret, currency=cur,
+              stops="nonstop" if a.nonstop else None, max_hours=a.max_hours)
+    label = f"{a.dep.upper()}->{a.arr.upper()} {a.date}" + (f" / {a.ret}" if a.ret else "")
+    if r["status"] != "ok":
+        detail = r.get("error") or f"cheapest {cur} {r.get('price', 0):.0f} from Google's thin page"
+        print(f"FARE WATCH {label}: {r['status'].upper()} - not recorded ({detail})")
+        return 2
+    past = history(path)
+    prev_low = min((h["price"] for h in past), default=None)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "price": r["price"],
+                            "currency": cur, "flights": r["flights"], "rows": r["rows"]}) + "\n")
+    alert = []
+    if a.below is not None and r["price"] <= a.below:
+        alert.append(f"at/below target {a.below:.0f}")
+    if prev_low is not None and r["price"] < prev_low:
+        alert.append(f"new low (was {prev_low:.0f})")
+    trend = "" if prev_low is None else f", low so far {min(prev_low, r['price']):.0f} over {len(past) + 1} checks"
+    print(f"FARE WATCH {label}: {cur} {r['price']:.0f} {'/'.join(r['flights'])}{trend}"
+          + (f" - ALERT: {'; '.join(alert)}" if alert else "") + (f" | {r['link']}" if r.get("link") else ""))
+    return 3 if alert else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))
