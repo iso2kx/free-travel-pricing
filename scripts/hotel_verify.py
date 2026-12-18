@@ -333,6 +333,13 @@ def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, childr
         occ = (v.get("ContentSummaryRequest") or {}).get("context", {}).get("occupancy")
         if isinstance(occ, dict) and "checkIn" in occ:
             occ["checkIn"] = ci_full
+        if isinstance(occ, dict):
+            occ.update({"numberOfAdults": adults, "numberOfChildren": children})
+        # the PRICES come from this block, not from searchCriteria: left at the template's 1 adult /
+        # 1 room, a --rooms 2 search returned exactly the 1-room prices (Las Vegas, 18 Dec 2026)
+        pocc = ps.get("occupancy")
+        if isinstance(pocc, dict):
+            pocc.update({"adults": adults, "children": children, "rooms": rooms})
     except (KeyError, TypeError) as e:
         return [], f"GraphQL template shape changed, cannot re-template: {e}"
 
@@ -423,6 +430,13 @@ def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, childr
             continue
         nightly = incl if incl is not None else excl
         stay = bincl if bincl is not None else bexcl
+        agoda_fees, fee_known = _agoda_fee_parts(room)
+        # "derived": the total is perBook.inclusive and the fee is estimated as perBook.inclusive minus
+        # basePrice.allInclusive (see _agoda_fee_parts). Any fallback total (tax-exclusive stay, or
+        # nightly x nights) says nothing about fees: "unknown".
+        fees_basis = "derived" if (bincl is not None and fee_known) else "unknown"
+        if fees_basis != "derived":
+            agoda_fees = None
         if stay is None and nightly is not None:
             stay = nightly * max(1, nights)
         total = stay
@@ -527,6 +541,8 @@ def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, childr
             "_price_incl": incl,          # per-night, tax-inclusive
             "_stay_excl": bexcl,          # whole-stay, tax-exclusive
             "_stay_incl": bincl,          # whole-stay, tax-inclusive
+            "_hotel_fees": agoda_fees,    # ESTIMATED fees inside the inclusive price (see _agoda_fee_parts)
+            "_fees_basis": fees_basis,    # "derived" | "unknown"
             "_room_sqm": enrich.get("cheapestRoomSizeSqm"),
             "_avail_rooms": room.get("availableRooms"),
             "_lat": geo.get("latitude"),
@@ -693,6 +709,85 @@ def _tripcom_list_filters(private_only=False, min_score=None, free_cxl=False, ma
     return ",".join(f)
 
 
+def _money(t):
+    """First amount in a price string -> float, or None. "$1,234.79" -> 1234.79.
+
+    Trip.com is always asked for an English locale (_locale() returns en-<country> or en-US, never a
+    decimal-comma one), so "," is normally a thousands separator. A decimal comma is still read
+    correctly when it is unambiguous: "248,39 €" -> 248.39 and "1.234,56" -> 1234.56; "1,234" stays
+    1234. A lone "," or "." is not a number (the old pattern matched a bare comma, then float("") raised).
+    """
+    m = re.search(r"\d[\d.,]*", t or "")
+    if not m:
+        return None
+    n = m.group(0).rstrip(".,")
+    if "," in n and "." in n:
+        dec = "," if n.rfind(",") > n.rfind(".") else "."
+        n = n.replace("." if dec == "," else ",", "").replace(",", ".")
+    elif "," in n:
+        n = n.replace(",", ".") if re.fullmatch(r"\d+,\d{1,2}", n) else n.replace(",", "")
+    elif n.count(".") > 1:
+        n = n.replace(".", "")                     # "1.234.567": thousands dots
+    try:
+        return float(n)
+    except ValueError:
+        return None
+
+
+def _trip_fees(room):
+    """Trip.com room -> (all-in whole-stay total, amount due at the hotel, fee names).
+
+    priceInfoLayer.total   = everything (room + taxes + fees due at the hotel)
+    payInfo.total          = the "Prepay Online" part only
+    payAtHotel.total/items = what the hotel charges on arrival (e.g. "Resort fee")
+    """
+    lay = room.get("priceInfoLayer") or {}
+    pay = lay.get("payInfo") or {}
+    at = lay.get("payAtHotel") or {}
+    due = _money((at.get("total") or {}).get("content"))
+    items = [i.get("title") for i in at.get("items") or [] if i.get("title")]
+    total = _money((lay.get("total") or {}).get("content"))
+    prepay = _money((pay.get("total") or {}).get("content"))
+    if total is None and prepay is not None:
+        total = prepay + (due or 0)
+    return total, (round(due, 2) if due else None), items
+
+
+def _agoda_fees(room):
+    """Agoda room -> ESTIMATED hotel fees inside the inclusive price, or None (see _agoda_fee_parts)."""
+    return _agoda_fee_parts(room)[0]
+
+
+def _agoda_fee_parts(room):
+    """Agoda room -> (estimated hotel fees inside the inclusive price or None, computable: bool).
+
+    computable is True when both figures below exist (the fee may still be None: a gap of 1 or less
+    is rounding, not a fee). The figure is a subtraction, not an itemised fee, so it is labelled an
+    estimate (fees_basis "derived") everywhere it is shown.
+
+    perBook.inclusive is the all-in stay price. loyaltyOfferSummary.basePrice.allInclusive is the room
+    with taxes only. The difference is the property's own fees (resort fee). Las Vegas, 18 Dec 2026:
+    Circus Circus 233.92 - 80.86 = 153.06, the same amount that Trip.com lists as the resort fee.
+    basePrice sits under perRoomPerNight but is a WHOLE-BOOKING figure: basePrice.exclusive equalled
+    perBook.exclusive on 99/99 Las Vegas and 100/100 Lisbon properties (Harrah's 112.75 both), so no
+    x nights; with 2 rooms perBook and basePrice both double, so the fee covers every room, no x rooms.
+    Cross-check 18 Dec 2026: equal to the cent to Trip.com's due-at-hotel amount for 13 of 16 Las Vegas
+    hotels on both sites. Lisbon (2 adults, 3 nights): Agoda's gap was EUR 6-35 while Trip.com listed
+    EUR 24 city tax due at the hotel, so in Lisbon the two sites do not count the city tax the same way.
+    """
+    known = False
+    for pr in room.get("pricing") or []:
+        price = pr.get("price") or {}
+        incl = ((price.get("perBook") or {}).get("inclusive") or {}).get("display")
+        base = ((((price.get("perRoomPerNight") or {}).get("inclusive") or {}).get("loyaltyOfferSummary") or {})
+                .get("basePrice") or {}).get("allInclusive")
+        if isinstance(incl, (int, float)) and isinstance(base, (int, float)):
+            known = True
+            if incl - base > 1:
+                return round(incl - base, 2), True
+    return None, known
+
+
 def _tripcom_rows(hotels, nights, currency):
     """fetchHotelList/SSR hotel dicts -> the raw row shape _normalise() expects."""
     rows, seen = [], set()
@@ -706,16 +801,17 @@ def _tripcom_rows(hotels, nights, currency):
         pi = room.get("priceInfo") or {}
         if pi.get("isHiddenPrice") or not pi.get("price"):
             continue
-        # whole-stay total: exact decimal from the price layer, else the explanation text
-        total = None
-        lay = (((room.get("priceInfoLayer") or {}).get("payInfo") or {}).get("total") or {})
-        m = re.search(r"([\d,]+(?:\.\d+)?)", lay.get("content") or "")
-        if m:
-            total = float(m.group(1).replace(",", ""))
+        # whole-stay total, ALL-IN: the layer's "Total" includes the fees due at the hotel (resort fee,
+        # some city taxes). payInfo.total is only the "Prepay Online" part: in Las Vegas (18 Dec 2026)
+        # it was USD 95.33 for a USD 248.39 stay, with a USD 153.06 resort fee due at the hotel.
+        total, due, fee_items = _trip_fees(room)
+        # "itemised": the total comes from Trip.com's price breakdown (priceInfoLayer). The fallbacks
+        # below (the "Total price" text, nightly x nights) say nothing about fees: "unknown".
+        fees_basis = "itemised" if total is not None else "unknown"
         if total is None:
-            m = re.search(r"Total price:\s*\D*([\d,]+(?:\.\d+)?)", pi.get("priceExplanation") or "")
+            m = re.search(r"Total price:\s*\D*(\d[\d,.]*)", pi.get("priceExplanation") or "")
             if m:
-                total = float(m.group(1).replace(",", ""))
+                total = _money(m.group(1))
         if total is None:
             total = float(pi["price"]) * max(1, nights)
         ci = hi.get("commentInfo") or {}
@@ -760,6 +856,9 @@ def _tripcom_rows(hotels, nights, currency):
             "_room_name": (room.get("summary") or {}).get("physicsName"),
             "_price_nightly": pi.get("price"),
             "_tags": tags[:4],
+            "_due_at_hotel": due,
+            "_fee_items": fee_items,
+            "_fees_basis": fees_basis,    # "itemised" | "unknown"
         })
     return rows
 
@@ -1263,7 +1362,9 @@ def _normalise(raw, merchant, city, nights, currency=None):
     """
     out = []
     for h in raw:
-        tot = _num(h.get("price"))
+        p = str(h.get("price") or "")
+        # adapter prices are plain decimals ("248.39"): round them; DOM prices keep the old parser
+        tot = round(float(p)) if re.fullmatch(r"\d+(?:\.\d+)?", p) else _num(p)
         if not tot or tot < 10:
             continue
         score_txt = h.get("score", "")
@@ -1292,7 +1393,17 @@ def _normalise(raw, merchant, city, nights, currency=None):
             "url": h.get("href", ""),
             "landmark_m": None,
             "landmark_walk_min": None,
+            # how the site states fees inside `total`: "itemised" (Trip.com breakdown), "derived"
+            # (Agoda, estimated by subtraction) or "unknown" (Booking.com, every DOM/fallback path).
+            # Adapters override it through their "_fees_basis" key below.
+            "fees_basis": "unknown",
         }
+        # Booking shows either "Includes taxes and fees" or "+ EUR 24 taxes and charges" (taxes on top)
+        # (only a "+" or "excl" counts, so a non-English "includes" line is never misread as taxes on top)
+        tx = str(h.get("taxes") or "").lower()
+        if merchant == "booking" and ("+" in tx or "excl" in tx) and "include" not in tx:
+            row["taxes_excluded"] = True
+            row["taxes_extra"] = _money(h["taxes"])
         # pass through every merchant-specific extra (leading-underscore keys)
         for k, v in h.items():
             if k.startswith("_") and v not in (None, "", [], {}):
@@ -1469,6 +1580,12 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
         primary["offers"] = [{"merchant": o["merchant"], "total": o["total"],
                               "per_night": o["per_night"], "room_type": o["room_type"],
                               "bed_config": o["bed_config"],
+                              "fees_basis": o.get("fees_basis") or "unknown",
+                              "due_at_hotel": o.get("due_at_hotel"),
+                              "fee_items": o.get("fee_items") or [],
+                              "hotel_fees": o.get("hotel_fees"),
+                              "taxes_excluded": bool(o.get("taxes_excluded")),
+                              "taxes_extra": o.get("taxes_extra"),
                               "free_cancellation": o["free_cancellation"],
                               "url": o["url"]} for o in g_offers]
         primary["merchants_seen"] = sorted({o["merchant"] for o in g})
@@ -1555,6 +1672,26 @@ def cleanup_tabs(port=None):
             _close_tab(t["id"], port)
             n += 1
     return n
+
+
+def _fee_note(o, cur, short=False):
+    """The fee note for a row or offer, worded by how the site states its fees (fees_basis).
+    "" when there is nothing to say (Booking's list gives no breakdown: the legend says so)."""
+    basis = o.get("fees_basis") or "unknown"
+    if o.get("due_at_hotel"):           # Trip.com's itemised breakdown: part of the total is paid there
+        if short:
+            return f"💵{o['due_at_hotel']:.0f} at hotel"
+        return (f"💵 {cur} {o['due_at_hotel']:.0f} of it due at the hotel"
+                + (f" ({', '.join(o['fee_items'])})" if o.get("fee_items") else ""))
+    if basis == "derived" and o.get("hotel_fees"):      # Agoda: a subtraction, so an estimate
+        return (f"💵incl. ≈{o['hotel_fees']:.0f} fees (est.)" if short
+                else f"💵 incl. ≈{cur} {o['hotel_fees']:.0f} fees (est.)")
+    if o.get("taxes_excluded"):
+        extra = o.get("taxes_extra")
+        return f"+{cur} {extra:.0f} taxes not in price" if extra and not short else "+taxes not in price"
+    if basis == "unknown" and o.get("merchant") not in (None, "booking"):
+        return "fees?"                  # a fallback total (Agoda DOM, Trip.com text): no breakdown
+    return ""
 
 
 def main(argv):
@@ -1673,6 +1810,9 @@ def main(argv):
         if not h["trusted"]:       flags.append("⚠fewRev")
         if h["new_listing"]:       flags.append("⚠new")
         if h["rooms_left"]:        flags.append("⏳" + h["rooms_left"].replace(" at this price", ""))
+        fee = _fee_note(h, res["currency"])
+        if fee:
+            flags.append(fee)
         lk = h.get("lockout")
         if lk == "LOCKOUT":
             flags.append(f"🔒LOCKOUT check-in {h['checkin_window']}"
@@ -1695,11 +1835,16 @@ def main(argv):
         # show every merchant's price for this property when more than one sells it
         if len(h.get("offers", [])) > 1:
             for o in h["offers"][1:]:
+                fee = _fee_note(o, res["currency"], short=True)
                 print(f"           ↳ {o['merchant']:<10} {res['currency']} {o['total']:<6}"
                       f" ({o['per_night']}/nt) {o['room_type']}"
-                      f"{' ✓cxl' if o['free_cancellation'] else ''}")
+                      f"{' ✓cxl' if o['free_cancellation'] else ''}{' ' + fee if fee else ''}")
     legend = ("\nlegend: score(reviews) · ✓cxl=free cancellation · payProp=pay at property · "
-              "⚠fewRev=<20 reviews · ⚠new=no track record · ⏳=rooms left")
+              "⚠fewRev=<20 reviews · ⚠new=no track record · ⏳=rooms left\n"
+              "        totals as each site states them; Trip.com itemises fees, Agoda fees are estimated, "
+              "Booking.com does not itemise; city tax may be counted differently\n"
+              "        💵 = fees inside the total (Trip.com: the part due at the hotel; Agoda: ≈ estimate) · "
+              "fees? = no fee breakdown for this price · +taxes not in price = Booking adds taxes on top")
     if len(res.get("merchants", [])) > 1:
         legend += ("\n        @merchant=cheapest seller · ↳=same property at another merchant · "
                    "properties on 1 merchant only are NOT cross-verified")

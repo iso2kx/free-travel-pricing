@@ -96,9 +96,12 @@ python3 scripts/tripcom_value.py inspect 2027-04-14 2027-04-17 <hotelId> --photo
     or `tripcom_flights.py` only when the user agrees. Never run them from a scheduled job.
 12. **Google Hotels prices (`hotel_fares.py`, `trip_planner.py`) ignore the number of adults.** Say so,
     and confirm the price with a live room check before the user books.
+13. **Name the fees.** When a `hotel_verify.py` row has `💵`, tell the user the fee and the part paid
+    at the hotel. Say that Agoda fees are estimates (`≈`) and that Booking.com does not itemise fees.
 
 ## Tests (offline, no network)
 ```bash
 cd scripts && python3 test_best_fares.py && python3 test_settings_hotels.py && python3 test_gflink.py && python3 test_error_envelope.py
+python3 test_hotel_fees.py
 python3 browser.py --selftest && python3 hotel_compare.py --selftest && python3 tripcom_value.py selftest && python3 tripcom_flights.py selftest
 ```

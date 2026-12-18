@@ -1,7 +1,8 @@
 # free-travel-pricing
 
-Compare the same hotel across booking sites, and let an AI agent judge hotels from their photos
-and review ratings. Flights come from the airlines' own fares. No API key and no account.
+Compare the same hotel across booking sites with the real total, fees included. Let an AI agent
+judge hotels from their photos and review ratings. Flights come from the airlines' own fares. No
+API key and no account.
 
 It is a skill for AI agents (a `SKILL.md` file plus Python scripts). The scripts also work as
 normal command-line tools.
@@ -15,11 +16,27 @@ matches the same property across the sites. One line per hotel, with the other s
 (`↳`). Filters for private rooms, guest score, stars, distance and free cancellation apply to
 every site.
 
+- **Fees made visible.** Trip.com lists each fee, such as a resort fee or a city tax, and the part
+  that you pay at the hotel. The tool adds it to the Trip.com price. Agoda includes fees in its
+  price, and the tool estimates the fee from Agoda's own numbers (`≈`, `est.`). Booking.com says
+  "includes taxes and fees" but does not itemise them. `💵` marks a fee.
+
 ![The same hotel on Booking.com, Agoda and Trip.com](assets/hotel-sites.png)
 
-In this run, Secret Patio Lisbon cost EUR 131 on Agoda and EUR 135 on Trip.com, and EasyHotel
-Lisbon cost EUR 207 on Trip.com and EUR 246 on Agoda. The tool needs a browser (see
+In this run, Secret Patio Lisbon cost EUR 131 on Agoda and EUR 160 on Trip.com, and EasyHotel
+Lisbon cost EUR 231 on Trip.com and EUR 242 on Agoda. Trip.com's EUR 231 is EUR 207 paid online
+plus a EUR 24 city tax paid at the hotel. Part of the Secret Patio gap can be city tax that the
+two sites count differently: Agoda's estimated fee for it was EUR 27, Trip.com's city tax EUR 24.
+The tool needs a browser (see
 [Optional: browser tools](#optional-browser-tools)) and has a terms-of-use warning.
+
+Fees matter most where hotels charge resort fees. In Las Vegas (same dates, 18 Dec 2026), Trip.com
+asked USD 95 online for Circus Circus and USD 153 more at the hotel. Agoda's USD 234 included the
+same USD 153 fee.
+
+Correction: before 18 Dec 2026 the tool showed Trip.com prices without the fees paid at the
+hotel (this README showed EUR 135 and EUR 207 above), and Agoda prices ignored `--adults` and
+`--rooms`. Update to get the fixed version.
 
 `best_hotels.py` does a similar merge without a browser, from Wego, Skiplagged and Trivago, with
 whole-stay prices including tax.
@@ -214,6 +231,8 @@ output.
 | `↳ agoda EUR 150` | The same hotel on another site, with that site's price. |
 | `PRIV`, `DORM`, `?` | Private room, dorm bed, or room type not given by the site. |
 | `⚠fewRev` | Fewer than 20 reviews. |
+| `💵 EUR 24 of it due at the hotel` | The price includes this fee, and you pay it at the hotel. |
+| `💵 incl. EUR 27 hotel fees` | The price includes this fee (resort fee or city tax). The site does not say when you pay it. |
 | `SELF-TRANSFER` | Separate tickets. A missed connection is not protected. You collect and re-check bags. |
 | `SELF-TRANSFER?` | Probably separate tickets (several airlines, not listed by Google). |
 | `FROM HHN` | The flight leaves from a different airport than the one you asked for. |
@@ -235,6 +254,10 @@ by default. If an airline's own site is hidden, add its domain to `airline_direc
 - **`hotel_compare.py` shows one photo for each hotel.** The hotel or the site selects the photo.
   It is usually the best room, not the cheapest room. Use the photo to reject a hotel, not to
   prove that a room is good. Hotelist allows 50 hotel lookups per day.
+- **Fees.** Trip.com lists each fee and when you pay it. Agoda includes fees in its price, and the
+  tool calculates the fee from Agoda's own numbers. In Las Vegas this matched Trip.com's resort fee
+  to the cent on 13 of 16 hotels. In Lisbon the Agoda figure is less exact. Booking.com says
+  "includes taxes and fees" with no breakdown.
 - **The `--private` filter of `hotel_verify.py` uses the hotel name** when a site does not give a
   room type. A hostel that does not use a word such as "hostel" in its name can stay in the list.
 - **Airline fares only means fewer results.** Kiwi.com and Skiplagged sell as agencies, so they
@@ -277,6 +300,7 @@ python3 test_best_fares.py
 python3 test_settings_hotels.py
 python3 test_gflink.py
 python3 test_error_envelope.py
+python3 test_hotel_fees.py
 python3 browser.py --selftest
 python3 hotel_compare.py --selftest
 python3 tripcom_value.py selftest
