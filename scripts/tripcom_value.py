@@ -28,7 +28,7 @@ W, H, COLS, MAXIMG = 450, 300, 4, 16          # 450x300 cells: 400x267 broke ffm
 
 # ---------- CDP helpers ----------
 def _tab():
-    req = urllib.request.Request(f"http://localhost:{PORT}/json/new?about:blank", method="PUT")
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/json/new?about:blank", method="PUT")
     tab = json.load(urllib.request.urlopen(req, timeout=8))
     s = hv._ws(tab, PORT); s.settimeout(60)
     return tab, hv._mk(s)
@@ -36,7 +36,7 @@ def _tab():
 
 def _close(tab):
     try:
-        urllib.request.urlopen(f"http://localhost:{PORT}/json/close/{tab['id']}", timeout=5)
+        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json/close/{tab['id']}", timeout=5)
     except Exception:
         pass
 
