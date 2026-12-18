@@ -1,8 +1,8 @@
 # free-travel-pricing
 
 Compare the same hotel across booking sites with the real total, fees included. Let an AI agent
-judge hotels from their photos and review ratings. Flights come from the airlines' own fares. No
-API key and no account.
+judge hotels from their photos, guest photos and the problems that guests report. Flights come
+from the airlines' own fares. No API key and no account.
 
 It is a skill for AI agents (a `SKILL.md` file plus Python scripts). The scripts also work as
 normal command-line tools.
@@ -43,12 +43,24 @@ hotel (this README showed EUR 135 and EUR 207 above), and Agoda prices ignored `
 `best_hotels.py` does a similar merge without a browser, from Wego, Skiplagged and Trivago, with
 whole-stay prices including tax.
 
-### 2. Hotel photos and review ratings for an AI agent
+### 2. Hotel photos, guest photos and deal-breakers for an AI agent
 
 `hotel_compare.py` makes one image with a numbered photo, the price and the review score of each
 hotel. With `--hotelist` it adds review ratings (cleanliness, newness, ambiance, amenities) and the
 good and bad points that guests mention. An agent with vision opens the image and removes hotels
 that look dated, dark or run-down before it recommends one. No browser is needed.
+
+- `--guest-photos` adds up to 3 photos that guests attached to their reviews, under each hotel's
+  own photo. Hotel photos usually show the best room. Guest photos are real photos by guests, but
+  not always of a room.
+- `--dealbreakers` reads each hotel's newest reviews and counts the problems that guests report:
+  noise, smoke, bugs, dirt or smell, air conditioning, shower and water, staff, fees, safety,
+  lifts, building work and wifi. `hotel_reviews.py` does the same for one hotel.
+
+![Four Lisbon hotels: the hotel's photo, the guest-photo strip (blurred in this README), price and score](assets/compare-guest.png)
+
+The guest photos are blurred in this README because they belong to the guests. The tool shows them
+sharp.
 
 ![Six Lisbon hotels in one image: photo, price and review score](assets/compare.png)
 
@@ -60,6 +72,20 @@ The text output for the same search, for the agent to read:
       + 😊 Very nice and clean hotel | 🛏️ Super nice beds and pillows | 🧹 Daily fresh towels and tidy rooms
       - 🔊 Extremely loud outside noise
 ```
+
+Deal-breakers for one hotel (real run, 18 Dec 2026, shortened):
+
+```text
+$ python scripts/hotel_reviews.py "Circus Circus" "Las Vegas"
+  reviews read: 69 newest, 2025-09-26 to 2026-12-15, from Wego (booking.com 49, expedia.com 20)
+  deal-breakers:
+    ⚠ REPEATED dirt or smell: 12 (17.4%), newest 2026-12-15 (5/10): "... very old and not clean room."
+    ⚠ REPEATED shower or water: 4 (5.8%), newest 2026-12-15 (5/10): "Leak in ceiling, no refrigerator, old room, resort fees"
+      air conditioning: 3 (4.3%), newest 2026-12-15 (5/10): "AC is below the window, haven't seen that for long time."
+```
+
+A problem is `REPEATED` when at least 3 reviews and at least 5% of the reviews read mention it.
+The counts are keyword matches in what guests disliked, so read the quotes before you drop a hotel.
 
 ### 3. Flights: airline fares only
 
@@ -123,6 +149,7 @@ slowly.
 ### Optional: browser tools
 
 `hotel_verify.py` and `tripcom_value.py` read hotel pages in a real browser. They do not log in.
+`hotel_reviews.py` and `hotel_compare.py --dealbreakers/--guest-photos` do not need a browser.
 `hotel_verify.py` opens the three sites at the same time, in up to 6 tabs. A search takes about
 65 to 75 seconds (Las Vegas and Lisbon, 18 Dec 2026). Results with a missing or near-empty site
 are not cached, so the next run tries again.
@@ -151,8 +178,9 @@ Set `FTP_CDP_URL=off` to stop steps 3 and 4.
 
 **Warning: terms of use.** The terms of Booking.com and Agoda do not allow automated access,
 including AI assistants that use a browser, for commercial or personal use. The `robots.txt` file
-of Trip.com does not allow the search pages and the API that `tripcom_value.py` and
-`tripcom_flights.py` use. If you use these tools, the risk is yours. Use them only for your own
+of Trip.com does not allow the search pages and the API that `tripcom_value.py`,
+`tripcom_flights.py` and `hotel_reviews.py` use (`hotel_reviews.py` makes 1 to 4 Trip.com requests
+for each hotel). If you use these tools, the risk is yours. Use them only for your own
 trips, at a low rate. Do not run them from a scheduled job.
 
 `tripcom_value.py --photos` also needs [ffmpeg](https://ffmpeg.org/) on your `PATH`, or set
@@ -203,6 +231,13 @@ python3 scripts/hotel_verify.py "Lisbon, Portugal" 2027-04-14 2027-04-17 --adult
 # Hotel photos, prices and review ratings in one image (no browser)
 python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --min-review 8 --hotelist
 
+# The same, plus guest photos and deal-breakers (about 40 s for each hotel; at most 6 hotels
+# unless you add --force; results are cached for 24 hours)
+python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --top 4 --dealbreakers --guest-photos
+
+# Deal-breakers and guest photos for one hotel
+python3 scripts/hotel_reviews.py "Circus Circus" "Las Vegas" --guest-photos
+
 # Hotels from Wego, Skiplagged and Trivago, whole-stay totals, 3 cheapest checked room by room
 python3 scripts/best_hotels.py Paris 2027-05-01 2027-05-04 --adults 2 --confirm 3
 
@@ -239,6 +274,7 @@ output.
 | `💵 EUR 24 of it due at the hotel` | The price includes this fee, and you pay it at the hotel. |
 | `💵 incl. EUR 27 hotel fees` | The price includes this fee (resort fee or city tax). The site does not say when you pay it. |
 | `same room` / `room may differ` / `room not named` | On a `↳` line: whether the other site sells the same room. |
+| `⚠ REPEATED` | In deal-breakers: at least 3 reviews and 5% of the reviews read report this problem. |
 | `SELF-TRANSFER` | Separate tickets. A missed connection is not protected. You collect and re-check bags. |
 | `SELF-TRANSFER?` | Probably separate tickets (several airlines, not listed by Google). |
 | `FROM HHN` | The flight leaves from a different airport than the one you asked for. |
@@ -266,6 +302,14 @@ by default. If an airline's own site is hidden, add its domain to `airline_direc
   "includes taxes and fees" with no breakdown.
 - **Same-room labels use room names.** Agoda's search list names no room, so its offers show
   `room not named`. Open the booking page to compare rooms.
+- **Deal-breaker counts are keyword matches.** They can count a word in the wrong sense (for
+  example "toiletries" under shower and water). Reviews come from Wego (Booking.com and Expedia
+  reviews). When Wego does not have the hotel, they come from Trip.com, and then only reviews rated
+  6/10 or lower count. Wego returns about 40 to 140 reviews for each hotel.
+- **Reviews are matched to a hotel by name and map position.** When the name is ambiguous (for
+  example "ibis Lisboa", which has four hotels), the tool shows no reviews and asks for the full
+  name. When it could check the name only, it says `name only, position not
+  checked`. Check that label before you trust the reviews.
 - **The `--private` filter of `hotel_verify.py` uses the hotel name** when a site does not give a
   room type. A hostel that does not use a word such as "hostel" in its name can stay in the list.
 - **Airline fares only means fewer results.** Kiwi.com and Skiplagged sell as agencies, so they
@@ -311,6 +355,7 @@ python3 test_error_envelope.py
 python3 test_hotel_fees.py
 python3 browser.py --selftest
 python3 hotel_compare.py --selftest
+python3 hotel_reviews.py --selftest
 python3 tripcom_value.py selftest
 python3 tripcom_flights.py selftest
 ```

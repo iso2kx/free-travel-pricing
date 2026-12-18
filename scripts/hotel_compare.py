@@ -6,7 +6,8 @@ No browser, no key. Sources (both public MCP endpoints, read 2026-12-16):
     (cleanliness, newness...) and review pros/cons. Hotelist allows 50 get_hotel calls a day per IP.
 
     python hotel_compare.py Lisbon 2027-04-14 2027-04-17 [--adults 2] [--top 8] [--min-review 8]
-                            [--max-stay 400] [--hotelist] [--out grid.jpg] [--json]
+                            [--max-stay 400] [--hotelist] [--dealbreakers] [--guest-photos]
+                            [--out grid.jpg] [--json]
     python hotel_compare.py --selftest
 
 Output: a numbered grid image (default ~/.cache/free-travel-pricing/compare/<city>_<dates>.jpg),
@@ -14,7 +15,21 @@ plus a numbered text list with the same numbers. An agent that can see images sh
 grid before it recommends a hotel: the photo catches what the numbers hide (a tired room, a dark
 windowless box, a building site next door).
 
-Limits: one photo per hotel, picked by the hotel or the site. It is usually the best room, not
+--dealbreakers: for each hotel, lists problems that guests complained about (noise, smoke, bugs,
+dirt...) under the hotel in the text list. It uses hotel_reviews.py: the hotel is first looked up
+on Trip.com (always, also for the name check), then Wego reviews are read, or Trip.com reviews rated
+6/10 or lower when Wego has no matching hotel or no reviews.
+--guest-photos: for each hotel, adds up to 3 recent photos that guests posted on Trip.com. They
+appear in the text list and as a second strip of small photos marked "guest" under each hotel's
+main photo. They are real guest photos, not always the room (a view, a breakfast...).
+When the hotel that hotel_reviews.py matched has a different name from the Trivago row, the list
+says so, and the grid's guest strip shows the matched name. Read it before trusting the row.
+Both flags are slow on purpose: per hotel up to 7 Wego calls (6 s apart) and 1-4 Trip.com calls,
+about 30-50 s, because Wego allows about 10 searches a minute and Trip.com's robots.txt does not
+allow /restapi/soa2/. Results are cached for 24 h (~/.cache/free-travel-pricing/reviews/). With
+either flag the tool refuses more than 6 hotels unless you add --force: use --top 4-6.
+
+Limits: one main photo per hotel, picked by the hotel or the site. It is usually the best room, not
 the cheapest one you would book. Use the grid to reject hotels, not to prove a room is good.
 Prices are Trivago metasearch deals: re-check the price on the booking site before you pay.
 """
@@ -31,6 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 UA = {"User-Agent": "free-travel-pricing/1.0"}
 CELL_W, PHOTO_H, TEXT_H, COLS = 420, 280, 92, 4
+GUEST_H = 118  # strip of up to 3 guest photos under the main photo (only with --guest-photos)
+MAX_CHECKED = 6  # --dealbreakers / --guest-photos: more hotels than this need --force
 
 
 def _num(s):
@@ -145,18 +162,61 @@ def _font(size):
     return ImageFont.load_default()
 
 
+def _guest_strip(canvas, d, r, x, y, fetch, font):
+    """Up to 3 guest photos side by side in the GUEST_H strip at (x, y), each marked 'guest'.
+    One photo per review first; when fewer than 3 reviews have photos, more photos of the same
+    reviews fill the empty places."""
+    gp = (r.get("review_check") or {}).get("guest_photos") or []
+    gap, n = 4, 3
+    tw, th = (CELL_W - 6 - gap * (n - 1)) // n, GUEST_H - 6
+    pics = [(g["url"], g) for g in gp] + [(u, g) for g in gp for u in g.get("more_urls") or []]
+    shown = 0
+    for url, g in pics:
+        if shown >= n:
+            break
+        try:
+            img = fetch(url)
+        except Exception:
+            continue
+        gx = x + 3 + shown * (tw + gap)
+        canvas.paste(_fit(img, tw, th), (gx, y + 3))
+        rt = g.get("rating")
+        label = "guest" + (f" {rt:g}/10" if isinstance(rt, (int, float)) else "")
+        if g.get("date") and d.textlength(f"{label} {g['date'][:7]}", font=font) + 8 <= tw - 6:
+            label += f" {g['date'][:7]}"
+        lw = int(d.textlength(label, font=font)) + 8
+        d.rectangle([gx, y + 3 + th - 17, gx + lw, y + 3 + th], fill=(20, 20, 20))
+        d.text((gx + 4, y + 3 + th - 16), label, fill=(255, 255, 255), font=font)
+        shown += 1
+    if not shown:
+        d.rectangle([x + 3, y + 3, x + CELL_W - 3, y + GUEST_H - 3], fill=(240, 240, 240))
+        d.text((x + 12, y + GUEST_H // 2 - 8), "no guest photos found", fill=(110, 110, 110), font=font)
+    elif any(s.startswith("Trip.com") for s in matched_names(r)):
+        # the photos belong to the hotel Trip.com matched, whose name differs from the row: say which
+        tname = (r.get("review_check") or {}).get("tripcom_name") or "?"
+        label = textwrap.shorten(f"guest photos of: {tname}", 60, placeholder="…")
+        lw = int(d.textlength(label, font=font)) + 8
+        d.rectangle([x + 3, y + 3, x + 3 + lw, y + 20], fill=(150, 20, 20))
+        d.text((x + 7, y + 4), label, fill=(255, 255, 255), font=font)
+
+
 def grid(rows, out, fetch=_fetch_image):
-    """Draw the numbered grid. Rows without a usable photo get a grey 'no photo' cell."""
+    """Draw the numbered grid. Rows without a usable photo get a grey 'no photo' cell.
+    When any row was checked for guest photos (--guest-photos), every cell gets a strip of up to
+    3 guest photos under its main photo, so all cells stay the same size."""
     from PIL import Image, ImageDraw
     n = len(rows)
     cols = min(COLS, n) or 1
     nrows = (n + cols - 1) // cols
-    W, H = cols * CELL_W, nrows * (PHOTO_H + TEXT_H)
+    guest = any("guest_photos" in (r.get("review_check") or {}) for r in rows)
+    gh = GUEST_H if guest else 0
+    cell_h = PHOTO_H + gh + TEXT_H
+    W, H = cols * CELL_W, nrows * cell_h
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
     d = ImageDraw.Draw(canvas)
-    big, small, badge = _font(17), _font(14), _font(22)
+    big, small, badge, tiny = _font(17), _font(14), _font(22), _font(12)
     for i, r in enumerate(rows):
-        x, y = (i % cols) * CELL_W, (i // cols) * (PHOTO_H + TEXT_H)
+        x, y = (i % cols) * CELL_W, (i // cols) * cell_h
         img = None
         for u in (r.get("photo2"), r.get("photo")):
             if u:
@@ -172,7 +232,9 @@ def grid(rows, out, fetch=_fetch_image):
             d.text((x + 20, y + PHOTO_H // 2 - 10), "no photo", fill=(90, 90, 90), font=big)
         d.rectangle([x + 3, y + 3, x + 43, y + 37], fill=(20, 20, 20))
         d.text((x + 12, y + 7), str(i + 1), fill=(255, 255, 255), font=badge)
-        ty = y + PHOTO_H + 4
+        if guest:
+            _guest_strip(canvas, d, r, x, y + PHOTO_H, fetch, tiny)
+        ty = y + PHOTO_H + gh + 4
         name = textwrap.shorten(r["name"], 40, placeholder="…")
         d.text((x + 8, ty), name, fill=(0, 0, 0), font=big)
         price = f"{r['currency']} {r['stay']:.0f} stay" + (f" ({r['night']:.0f}/night)" if r.get("night") else "")
@@ -185,6 +247,22 @@ def grid(rows, out, fetch=_fetch_image):
         d.text((x + 8, ty + 64), textwrap.shorten(r["where"], 52, placeholder="…"), fill=(90, 90, 90), font=small)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     canvas.save(out, "JPEG", quality=85)  # plain JPEG: no EXIF/metadata written
+    return out
+
+
+def _norm_name(s):
+    return " ".join(re.findall(r"\w+", (s or "").lower()))
+
+
+def matched_names(r):
+    """The names hotel_reviews matched for this row, when they differ from the row's own name:
+    ["Trip.com 'X'", "Wego 'Y'"] (empty when every matched name is the row's name)."""
+    rc = r.get("review_check") or {}
+    out = []
+    for site, key in (("Trip.com", "tripcom_name"), ("Wego", "wego_name")):
+        n = rc.get(key)
+        if n and _norm_name(n) != _norm_name(r.get("name")):
+            out.append(f"{site} '{n}'")
     return out
 
 
@@ -202,7 +280,30 @@ def text_lines(rows):
             lines.append("      - " + " | ".join(hl["cons"]))
         if r.get("url"):
             lines.append(f"      deal: {r['url']}")
+        if r.get("review_check"):
+            import hotel_reviews
+            other = matched_names(r)
+            if other:
+                lines.append(f"      ⚠ reviews/photos below are for {' / '.join(other)}, not exactly "
+                             f"'{r['name']}': check it is the same hotel")
+            lines.extend(hotel_reviews.lines(r["review_check"]))
     return lines
+
+
+def add_reviews(rows, city, *, dealbreakers=True, photos=False, check=None):
+    """Adds r['review_check'] = hotel_reviews.check(...) to each row: deal-breakers and/or guest photos.
+    Slow on purpose (Wego and Trip.com limits), about 30-50 s per hotel unless cached for 24 h; errors
+    are kept as text."""
+    if check is None:
+        import hotel_reviews
+        check = hotel_reviews.check
+    for i, r in enumerate(rows, 1):
+        print(f"  reviews/photos {i}/{len(rows)}: {r['name']}", file=sys.stderr, flush=True)
+        try:
+            r["review_check"] = check(r["name"], city, photos=photos, reviews=dealbreakers)
+        except Exception as e:
+            r["review_check"] = {"reviews_error": f"{type(e).__name__}: {e}"[:200]}
+    return rows
 
 
 def _default_out(city, a, b):
@@ -217,14 +318,28 @@ def main(argv=None):
     ap.add_argument("city"); ap.add_argument("arrival"); ap.add_argument("departure")
     ap.add_argument("--adults", type=int, default=None)
     ap.add_argument("--currency", default=None)
-    ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--top", type=int, default=8,
+                    help=f"hotels to show (default 8; at most {MAX_CHECKED} with --dealbreakers/--guest-photos "
+                         f"unless --force)")
     ap.add_argument("--min-review", type=float, default=0.0)
     ap.add_argument("--max-stay", type=float, default=None, help="drop hotels above this whole-stay price")
     ap.add_argument("--sort", choices=("price", "review"), default="price")
     ap.add_argument("--hotelist", action="store_true", help="add Hotelist sub-ratings, pros/cons and photo (50 lookups/day)")
+    ap.add_argument("--dealbreakers", action="store_true",
+                    help="list guest complaints per hotel (Trip.com lookup always, then Wego reviews, else Trip.com "
+                         "reviews; up to 7 Wego + 4 Trip.com calls, ~30-50 s per hotel, cached 24 h)")
+    ap.add_argument("--guest-photos", action="store_true",
+                    help="add up to 3 Trip.com guest photos per hotel, in the list and the grid (real guest photos, "
+                         "not always the room)")
+    ap.add_argument("--force", action="store_true",
+                    help=f"allow more than {MAX_CHECKED} hotels with --dealbreakers/--guest-photos")
     ap.add_argument("--out", default=None)
     ap.add_argument("--json", action="store_true")
     a = S.fill_party(ap.parse_args(argv))
+    if a.dealbreakers or a.guest_photos:
+        err = too_many(a.top, True, a.force)          # refuse before any network call
+        if err:
+            sys.exit(err)
     cur = S.cur(a.currency)
     country = (S.get("country") or "US").upper()
     rows = trivago_rows(a.city, a.arrival, a.departure, a.adults or 1, cur, country)
@@ -235,6 +350,8 @@ def main(argv=None):
         sys.exit("no hotels matched (try a lower --min-review or a higher --max-stay)")
     if a.hotelist:
         rows = add_hotelist(rows, a.city)
+    if a.dealbreakers or a.guest_photos:
+        rows = add_reviews(rows, a.city, dealbreakers=a.dealbreakers, photos=a.guest_photos)
     out = grid(rows, a.out or _default_out(a.city, a.arrival, a.departure))
     if a.json:
         print(json.dumps({"grid": out, "hotels": rows}, ensure_ascii=False, indent=1))
@@ -244,6 +361,22 @@ def main(argv=None):
     print("\n".join(text_lines(rows)))
     print(f"\nPHOTO GRID: {out}")
     print("Look at the grid before you recommend: one photo per hotel, usually its best room.")
+    if a.guest_photos:
+        print("The small photos marked 'guest' were posted by guests on Trip.com: real guest photos, not always "
+              "the room.")
+    if a.dealbreakers or a.guest_photos:
+        print("Check the matched hotel names under each row ('name only, position not checked' = matched by "
+              "name alone).")
+    if a.dealbreakers:
+        print("Deal-breaker counts are keyword matches. Read the quotes before you drop a hotel.")
+
+
+def too_many(top, checking, force):
+    """Error text when --dealbreakers/--guest-photos would run on more than MAX_CHECKED hotels."""
+    if checking and top > MAX_CHECKED and not force:
+        return (f"--top {top} with --dealbreakers/--guest-photos is up to {top * 7} Wego and {top * 4} Trip.com "
+                f"calls: use --top {MAX_CHECKED} or less, or add --force")
+    return None
 
 
 def _selftest():
@@ -272,6 +405,80 @@ def _selftest():
     assert any("Hotel A" in l for l in text_lines(rows))
     assert same_hotel("Smy Lisboa", "SMY Lisboa Hotel") and same_hotel("HF Fenix Lisboa", "Hotel HF Fenix Lisboa")
     assert not same_hotel("Radisson Blu Hotel, Lisbon", "Moov Hotel Lisboa Oriente")
+
+    # --guest-photos / --dealbreakers layout, with a fake check() and fake fetch (no network)
+    def fake_check(name, city, photos=False, reviews=True):
+        d = {"name": name, "city": city}
+        if reviews:
+            d.update(read=10, first="2026-01-01", last="2026-12-01", source="wego", problems=[],
+                     source_label="Wego (booking.com 10)")
+        if photos:
+            d["guest_photos"] = [] if name == "Hostel B" else [
+                {"url": f"g{k}", "rating": 8, "date": "2026-11-0%d" % (k + 1), "text": "nice", "more": 0}
+                for k in range(4)]
+        return d
+    seen = []
+    colours = {"g0": (200, 40, 40), "g1": (40, 200, 40), "g2": (40, 40, 200)}
+
+    def fake2(u):
+        seen.append(u)
+        return Image.new("RGB", (300, 200), colours.get(u, (120, 160, 200)))
+    rows2 = add_reviews([dict(r) for r in rows], "Lisbon", dealbreakers=True, photos=True, check=fake_check)
+    out2 = os.path.join(tempfile.mkdtemp(), "g2.jpg")
+    grid(rows2, out2, fetch=fake2)
+    im2 = Image.open(out2)
+    assert im2.size == (2 * CELL_W, PHOTO_H + GUEST_H + TEXT_H), im2.size
+    assert not im2.info.get("exif") and im2.format == "JPEG"
+    assert [u for u in seen if u.startswith("g")] == ["g0", "g1", "g2"]       # max 3 guest photos, in order
+    tw = (CELL_W - 6 - 8) // 3
+    for k, c in enumerate(((200, 40, 40), (40, 200, 40), (40, 40, 200))):    # 3 thumbnails side by side
+        px = im2.convert("RGB").getpixel((3 + k * (tw + 4) + tw // 2, PHOTO_H + 20))
+        assert all(abs(a - b) < 40 for a, b in zip(px, c)), (k, px)
+    px = im2.convert("RGB").getpixel((CELL_W + CELL_W // 2, PHOTO_H + 10))
+    assert all(v > 220 for v in px), px                                       # hotel 2: light "no guest photos"
+    tl = text_lines(rows2)
+    assert any("reviews read: 10 newest" in l for l in tl) and any("guest photo 2026-11-01" in l for l in tl), tl
+    assert any("guest photos: none on Trip.com" in l for l in tl), tl
+    # without --guest-photos (no 'guest_photos' key) the old size stays, even with deal-breakers
+    rows3 = add_reviews([dict(r) for r in rows], "Lisbon", dealbreakers=True, photos=False, check=fake_check)
+    grid(rows3, out2, fetch=fake)
+    assert Image.open(out2).size == (2 * CELL_W, PHOTO_H + TEXT_H)
+    # one review with 3 photos fills all 3 places (first photo of each review comes first)
+    seen.clear()
+    one = [dict(rows[0], review_check={"guest_photos": [
+        {"url": "g0", "more_urls": ["g1", "g2", "g9"], "rating": 9.5, "date": "2026-12-13", "text": "", "more": 3}]})]
+    grid(one, out2, fetch=fake2)
+    assert [u for u in seen if u.startswith("g")] == ["g0", "g1", "g2"], seen
+    assert Image.open(out2).size == (CELL_W, PHOTO_H + GUEST_H + TEXT_H)
+
+    # F2: the matched name is shown when it differs from the row's name (text and grid)
+    row = dict(rows[0], name="Circus Circus Las Vegas", review_check={
+        "tripcom_name": "Circus Circus Hotel, Casino & Theme Park", "tripcom_id": 715921,
+        "tripcom_match": "name only, position not checked",
+        "guest_photos": [{"url": "g0", "rating": 8, "date": "2026-11-01", "text": "", "more": 0}]})
+    assert matched_names(row) == ["Trip.com 'Circus Circus Hotel, Casino & Theme Park'"]
+    tl = text_lines([row])
+    assert any("⚠ reviews/photos below are for Trip.com 'Circus Circus Hotel, Casino & Theme Park'" in l
+               for l in tl), tl
+    assert any("name only, position not checked" in l for l in tl), tl
+    same = dict(rows[0], name="Palace Station Hotel & Casino",
+                review_check={"tripcom_name": "Palace Station Hotel & Casino", "tripcom_id": 1})
+    assert matched_names(same) == [] and not any("⚠ reviews/photos" in l for l in text_lines([same]))
+    grid([row], out2, fetch=fake2)
+    px = Image.open(out2).convert("RGB").getpixel((6, PHOTO_H + 12))             # red name label on the strip
+    assert px[0] > 110 and px[1] < 80 and px[2] < 80, px
+    grid([dict(row, name="Circus Circus Hotel, Casino & Theme Park")], out2, fetch=fake2)
+    px = Image.open(out2).convert("RGB").getpixel((6, PHOTO_H + 12))             # same name: no label
+    assert all(abs(a - b) < 40 for a, b in zip(px, (200, 40, 40))), px
+
+    # F14: more than MAX_CHECKED hotels with the slow flags needs --force
+    assert too_many(8, True, False) and "--force" in too_many(8, True, False)
+    assert too_many(8, True, True) is None and too_many(6, True, False) is None and too_many(20, False, False) is None
+    try:
+        main(["Lisbon", "2027-04-14", "2027-04-17", "--dealbreakers"])           # exits before any network call
+        raise AssertionError("main() should refuse --top 8 with --dealbreakers")
+    except SystemExit as e:
+        assert "--force" in str(e.code), e.code
     print("ALL TESTS PASSED")
 
 

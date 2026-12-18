@@ -58,6 +58,8 @@ python3 scripts/tripcom_flights.py LIS LHR 2027-04-17 --top 10      # checked-ba
 python3 scripts/trip_planner.py FRA Lisbon:LIS:2027-04-14:2027-04-17   # flights + hotels total
 # Hotel photos and review ratings (no browser)
 python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --hotelist   # numbered photo grid
+#   --guest-photos (guest photos under each hotel) --dealbreakers (problems guests report); ~40 s per hotel
+python3 scripts/hotel_reviews.py "Circus Circus" "Las Vegas" --guest-photos          # one hotel: deal-breakers + guest photos
 python3 scripts/hotelist.py search Lisbon --max-usd 150             # review pros and cons
 python3 scripts/hotel_fares.py Lisbon 2027-04-14 2027-04-17 1 8 --merchants   # Google Hotels sellers
 # Optional, needs a browser (scripts/browser.py finds or starts one; see README)
@@ -99,10 +101,15 @@ python3 scripts/tripcom_value.py inspect 2027-04-14 2027-04-17 <hotelId> --photo
     and confirm the price with a live room check before the user books.
 13. **Name the fees.** When a `hotel_verify.py` row has `💵`, tell the user the fee and the part paid
     at the hotel. Say that Agoda fees are estimates (`≈`) and that Booking.com does not itemise fees.
+14. **Deal-breakers are keyword counts.** Quote the problem, the count, the date and the guest's
+    words. Drop a hotel for a `REPEATED` problem only after you read the quote. If the output says
+    `name only, position not checked`, tell the user the match is not confirmed. `hotel_reviews.py`
+    calls Trip.com's API (its `robots.txt` does not allow this): use it for the user's own trip, for
+    a few hotels, and never from a scheduled job.
 
 ## Tests (offline, no network)
 ```bash
 cd scripts && python3 test_best_fares.py && python3 test_settings_hotels.py && python3 test_gflink.py && python3 test_error_envelope.py
-python3 test_hotel_fees.py
+python3 test_hotel_fees.py && python3 hotel_reviews.py --selftest
 python3 browser.py --selftest && python3 hotel_compare.py --selftest && python3 tripcom_value.py selftest && python3 tripcom_flights.py selftest
 ```
