@@ -1,8 +1,8 @@
 # free-travel-pricing
 
 Compare the same hotel across booking sites with the real total, fees included. Let an AI agent
-judge hotels from their photos, guest photos and the problems that guests report. Flights come
-from the airlines' own fares. No API key and no account.
+judge hotels from their photos, guest photos and the problems that guests report. Watch a booked
+hotel for a price drop. Flights come from the airlines' own fares. No API key and no account.
 
 It is a skill for AI agents (a `SKILL.md` file plus Python scripts). The scripts also work as
 normal command-line tools.
@@ -87,7 +87,27 @@ $ python scripts/hotel_reviews.py "Circus Circus" "Las Vegas"
 A problem is `REPEATED` when at least 3 reviews and at least 5% of the reviews read mention it.
 The counts are keyword matches in what guests disliked, so read the quotes before you drop a hotel.
 
-### 3. Flights: airline fares only
+### 3. Watch a booked hotel for a price drop
+
+If your booking has free cancellation, a lower price later can save money. `hotel_watch.py`
+checks the price of one hotel once per run, keeps a history, and alerts when the price falls
+below what you paid. Run it from a scheduled job (cron) once or twice a day. It never books or
+cancels.
+
+```text
+$ python scripts/hotel_watch.py "Smy Lisboa" Lisbon 2027-04-14 2027-04-17 --paid 300 --currency EUR --adults 2
+HOTEL WATCH Smy Lisboa, Lisbon 2027-04-14..2027-04-17: EUR 238 for 2 adult(s), 1 room(s) via Hotel Site
+[trivago, Smy Lisboa] (paid 300, -62) - ALERT: 62 (21%) below what you paid. May be another seller or
+room, and may leave out hotel fees: check the same room and cancellation terms before you rebook.
+```
+
+Exit code 0 = no alert, 3 = alert, 2 = check failed or hotel not found (nothing is recorded).
+`--currency` is required, so the price and what you paid are in the same currency. If the only
+match has extra words in its name (for example "Circus Circus Manor Motor Lodge" for "Circus
+Circus"), the watch stops and asks for the full name, or `--accept-name`. After the first check it
+only prices the hotel name that it recorded.
+
+### 4. Flights: airline fares only
 
 `best_fares.py` asks Google Flights and Wego at the same time and merges the results by flight
 number. By default it shows only fares that the airline sells itself.
@@ -238,6 +258,9 @@ python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --top 4
 # Deal-breakers and guest photos for one hotel
 python3 scripts/hotel_reviews.py "Circus Circus" "Las Vegas" --guest-photos
 
+# Watch a booked hotel (cron-safe; exit 3 = alert)
+python3 scripts/hotel_watch.py "Smy Lisboa" Lisbon 2027-04-14 2027-04-17 --paid 300 --currency EUR --adults 2 --cancel-by 2027-04-10
+
 # Hotels from Wego, Skiplagged and Trivago, whole-stay totals, 3 cheapest checked room by room
 python3 scripts/best_hotels.py Paris 2027-05-01 2027-05-04 --adults 2 --confirm 3
 
@@ -310,6 +333,9 @@ by default. If an airline's own site is hidden, add its domain to `airline_direc
   example "ibis Lisboa", which has four hotels), the tool shows no reviews and asks for the full
   name. When it could check the name only, it says `name only, position not
   checked`. Check that label before you trust the reviews.
+- **`hotel_watch.py` uses Trivago's cheapest price.** It can come from a different seller or room
+  than your booking, and Trivago does not say if it includes fees paid at the hotel. Check the same
+  room and the cancellation terms before you cancel and rebook.
 - **The `--private` filter of `hotel_verify.py` uses the hotel name** when a site does not give a
   room type. A hostel that does not use a word such as "hostel" in its name can stay in the list.
 - **Airline fares only means fewer results.** Kiwi.com and Skiplagged sell as agencies, so they
@@ -356,6 +382,7 @@ python3 test_hotel_fees.py
 python3 browser.py --selftest
 python3 hotel_compare.py --selftest
 python3 hotel_reviews.py --selftest
+python3 hotel_watch.py --selftest
 python3 tripcom_value.py selftest
 python3 tripcom_flights.py selftest
 ```

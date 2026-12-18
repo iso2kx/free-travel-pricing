@@ -60,6 +60,7 @@ python3 scripts/trip_planner.py FRA Lisbon:LIS:2027-04-14:2027-04-17   # flights
 python3 scripts/hotel_compare.py Lisbon 2027-04-14 2027-04-17 --adults 2 --hotelist   # numbered photo grid
 #   --guest-photos (guest photos under each hotel) --dealbreakers (problems guests report); ~40 s per hotel
 python3 scripts/hotel_reviews.py "Circus Circus" "Las Vegas" --guest-photos          # one hotel: deal-breakers + guest photos
+python3 scripts/hotel_watch.py "Smy Lisboa" Lisbon 2027-04-14 2027-04-17 --paid 300 --currency EUR --adults 2 --cancel-by 2027-04-10   # cron-safe; exit 3 = alert
 python3 scripts/hotelist.py search Lisbon --max-usd 150             # review pros and cons
 python3 scripts/hotel_fares.py Lisbon 2027-04-14 2027-04-17 1 8 --merchants   # Google Hotels sellers
 # Optional, needs a browser (scripts/browser.py finds or starts one; see README)
@@ -106,10 +107,13 @@ python3 scripts/tripcom_value.py inspect 2027-04-14 2027-04-17 <hotelId> --photo
     `name only, position not checked`, tell the user the match is not confirmed. `hotel_reviews.py`
     calls Trip.com's API (its `robots.txt` does not allow this): use it for the user's own trip, for
     a few hotels, and never from a scheduled job.
+15. **`hotel_watch.py` only alerts.** Never cancel or book for the user. Tell the user to check the
+    same room and the cancellation terms before rebooking. A scheduled job may run it without
+    `--wego`: the default check asks Trivago only.
 
 ## Tests (offline, no network)
 ```bash
 cd scripts && python3 test_best_fares.py && python3 test_settings_hotels.py && python3 test_gflink.py && python3 test_error_envelope.py
-python3 test_hotel_fees.py && python3 hotel_reviews.py --selftest
+python3 test_hotel_fees.py && python3 hotel_reviews.py --selftest && python3 hotel_watch.py --selftest
 python3 browser.py --selftest && python3 hotel_compare.py --selftest && python3 tripcom_value.py selftest && python3 tripcom_flights.py selftest
 ```
