@@ -83,7 +83,8 @@ python3 scripts/tripcom_value.py inspect 2027-04-14 2027-04-17 <hotelId> --photo
    `child total est.` (Wego) and hotel prices marked `+tax` (Skiplagged) are estimates: say so.
 7. **Quote a hotel as bookable only when its row is marked ✓** (rooms checked live) or comes
    from `hotel_verify.py`. Separate dorm beds and capsules from private rooms; `--private` removes
-   them. When `hotel_verify.py` shows `↳` lines, give the user each site's price for that hotel.
+   them. When `hotel_verify.py` shows `↳` lines, give the user each site's price for that hotel,
+   and say if the line is marked `room may differ` or `room not named`.
 8. **Prices change.** Re-check before booking, and give the printed booking link, not a site name.
 9. **Do not upgrade `fli`** past 0.9.0 (`pip install flights==0.9.0`). Version 0.11 reads fewer results
    and refuses multi-city searches. `explore.py` alone uses 0.11, from its own environment.

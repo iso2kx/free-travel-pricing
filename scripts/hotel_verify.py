@@ -788,6 +788,64 @@ def _agoda_fee_parts(room):
     return None, known
 
 
+# Counts and smoking are NOT stop words: "One-Bedroom" vs "Two-Bedroom" and "Smoking" vs "Non-Smoking"
+# are different rooms. room_match compares them on their own (bed counts are taken out by _BEDS first).
+_ROOM_STOP = {"room", "rooms", "with", "and", "the", "a", "an", "bed", "beds",
+              "type", "assigned", "at", "check", "in", "on", "arrival", "view"}
+_NUM_WORDS = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6"}
+_SMOKING = re.compile(r"\b(non)?[\s-]?smoking\b", re.I)
+_BEDS = re.compile(r"\b(?:(\d+|one|two)\s*)?(king|queen|double|twin|single|full|bunk)s?\b", re.I)
+
+
+def _beds(name):
+    out = set()
+    for n, kind in _BEDS.findall(name or ""):
+        n = {"one": "1", "two": "2", "": "1"}.get(n.lower(), n)
+        out.add(f"{n} {kind.lower()}")
+    return out
+
+
+def _smoking(name):
+    """'non' (Non-Smoking), 'yes' (Smoking) or None (not stated)."""
+    m = _SMOKING.search(name or "")
+    return None if not m else ("non" if m.group(1) else "yes")
+
+
+def _room_words(name):
+    """Room-name words without bed words, smoking words or stop words; one/two -> 1/2."""
+    t = _SMOKING.sub(" ", _BEDS.sub(" ", (name or "").lower()))
+    return {_NUM_WORDS.get(w, w) for w in re.findall(r"[a-z0-9]+", t) if w not in _ROOM_STOP}
+
+
+def room_match(a, b):
+    """Label how sure we are that two sites price the same room (a, b: rows or offers).
+
+    "room not named"  either list shows no room name (Agoda's list never does)
+    "room may differ" the bed types differ, or the room names share few words
+    "same room"       same beds (or none stated) and most room-name words in common
+    """
+    na, nb = (a.get("room_name") or "").strip(), (b.get("room_name") or "").strip()
+    if not na or not nb:
+        return "room not named"
+    # beds from the room name plus the separate bed line (Booking: "Room Type Assigned on Arrival" + "1 king bed")
+    ba = _beds(f"{na} {a.get('bed_config') or ''}")
+    bb = _beds(f"{nb} {b.get('bed_config') or ''}")
+    if ba and bb and ba != bb:
+        return "room may differ"
+    # smoking only counts when both names state it ("Non-Smoking" vs "Smoking")
+    sa, sb = _smoking(na), _smoking(nb)
+    if sa and sb and sa != sb:
+        return "room may differ"
+    # bed words were compared above, so they leave the word sets ("2 Queens" == "2 Queen Beds")
+    ta, tb = _room_words(na), _room_words(nb)
+    da, db = {w for w in ta if w.isdigit()}, {w for w in tb if w.isdigit()}
+    if da and db and da != db:              # "One-Bedroom" vs "Two-Bedroom"
+        return "room may differ"
+    if not ta and not tb:
+        return "same room" if ba == bb else "room may differ"
+    return "same room" if len(ta & tb) / max(len(ta), len(tb)) >= 0.6 else "room may differ"  # max: an extra word (balcony, suite) is a different room
+
+
 def _tripcom_rows(hotels, nights, currency):
     """fetchHotelList/SSR hotel dicts -> the raw row shape _normalise() expects."""
     rows, seen = [], set()
@@ -1404,6 +1462,8 @@ def _normalise(raw, merchant, city, nights, currency=None):
         if merchant == "booking" and ("+" in tx or "excl" in tx) and "include" not in tx:
             row["taxes_excluded"] = True
             row["taxes_extra"] = _money(h["taxes"])
+        if merchant == "booking" and h.get("unit"):
+            row["room_name"] = h["unit"].split(" | ")[0].strip()
         # pass through every merchant-specific extra (leading-underscore keys)
         for k, v in h.items():
             if k.startswith("_") and v not in (None, "", [], {}):
@@ -1490,6 +1550,60 @@ def _scrape_merchant(merchant, city, checkin, checkout, currency, adults, rooms,
     return rows, err, url
 
 
+def _group_offers(all_rows):
+    """Rows from every merchant -> one hotel per normalised name, cheapest first.
+
+    Each hotel is a copy of its cheapest row (the headline) plus "offers": the cheapest offer per
+    merchant, headline first. Every later offer carries room_match and room_match_vs, the merchant
+    whose room it was compared with: the headline offer, or, when the headline names no room
+    (Agoda's list never does), the first offer that names one. The printout says "same room as
+    <merchant>" when that merchant is not the headline, so the label is never read against a room
+    the traveller is not looking at.
+    """
+    groups = {}
+    for r in all_rows:
+        groups.setdefault(r["match_key"] or r["name"].lower(), []).append(r)
+
+    hotels = []
+    for g in groups.values():
+        g.sort(key=lambda x: x["total"])
+        primary = dict(g[0])
+        seen_m, g_offers = set(), []
+        for o in g:  # cheapest offer per merchant: a merchant listing the property twice is one site
+            if o["merchant"] not in seen_m:
+                seen_m.add(o["merchant"]); g_offers.append(o)
+        ref = next((o for o in g_offers if o.get("room_name")), g_offers[0])
+        offers = []
+        for o in g_offers:
+            vs = None if o is g_offers[0] else (g_offers[0] if o is ref else ref)
+            offers.append({"merchant": o["merchant"], "total": o["total"],
+                           "per_night": o["per_night"], "room_type": o["room_type"],
+                           "bed_config": o["bed_config"],
+                           "room_name": o.get("room_name") or "",
+                           "room_match": room_match(vs, o) if vs is not None else None,
+                           "room_match_vs": vs["merchant"] if vs is not None else None,
+                           "fees_basis": o.get("fees_basis") or "unknown",
+                           "due_at_hotel": o.get("due_at_hotel"),
+                           "fee_items": o.get("fee_items") or [],
+                           "hotel_fees": o.get("hotel_fees"),
+                           "taxes_excluded": bool(o.get("taxes_excluded")),
+                           "taxes_extra": o.get("taxes_extra"),
+                           "free_cancellation": o["free_cancellation"],
+                           "url": o["url"]})
+        primary["offers"] = offers
+        primary["merchants_seen"] = sorted({o["merchant"] for o in g})
+        primary["cross_verified"] = len(primary["merchants_seen"]) > 1
+        if len(g) > 1:
+            primary["price_spread"] = g[-1]["total"] - g[0]["total"]
+            primary["beats_next_by"] = g[1]["total"] - g[0]["total"]
+        else:
+            primary["price_spread"] = 0
+            primary["beats_next_by"] = None
+        hotels.append(primary)
+    hotels.sort(key=lambda x: x["total"])
+    return hotels
+
+
 def verify(city, checkin, checkout, currency=None, private_only=False, port=None,
            adults=1, rooms=1, children=0, min_score=None, stars=None, amenities=None,
            nflt_extra=None, cache_ttl=3600, keep_tab=False, landmark=None, landmark_top=10,
@@ -1565,40 +1679,7 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
         all_rows += rows
 
     # ---- cross-merchant match: group by normalised name, keep cheapest as primary ----
-    groups = {}
-    for r in all_rows:
-        groups.setdefault(r["match_key"] or r["name"].lower(), []).append(r)
-
-    hotels = []
-    for _k, g in groups.items():
-        g.sort(key=lambda x: x["total"])
-        primary = dict(g[0])
-        seen_m, g_offers = set(), []
-        for o in g:  # cheapest offer per merchant: a merchant listing the property twice is one site
-            if o["merchant"] not in seen_m:
-                seen_m.add(o["merchant"]); g_offers.append(o)
-        primary["offers"] = [{"merchant": o["merchant"], "total": o["total"],
-                              "per_night": o["per_night"], "room_type": o["room_type"],
-                              "bed_config": o["bed_config"],
-                              "fees_basis": o.get("fees_basis") or "unknown",
-                              "due_at_hotel": o.get("due_at_hotel"),
-                              "fee_items": o.get("fee_items") or [],
-                              "hotel_fees": o.get("hotel_fees"),
-                              "taxes_excluded": bool(o.get("taxes_excluded")),
-                              "taxes_extra": o.get("taxes_extra"),
-                              "free_cancellation": o["free_cancellation"],
-                              "url": o["url"]} for o in g_offers]
-        primary["merchants_seen"] = sorted({o["merchant"] for o in g})
-        primary["cross_verified"] = len(primary["merchants_seen"]) > 1
-        if len(g) > 1:
-            primary["price_spread"] = g[-1]["total"] - g[0]["total"]
-            primary["beats_next_by"] = g[1]["total"] - g[0]["total"]
-        else:
-            primary["price_spread"] = 0
-            primary["beats_next_by"] = None
-        hotels.append(primary)
-    hotels.sort(key=lambda x: x["total"])
-    rows = hotels
+    rows = _group_offers(all_rows)
 
     # --- landmark distance: geocode once, then walk-route the top-N cheapest ---
     landmark_coord = None
@@ -1692,6 +1773,24 @@ def _fee_note(o, cur, short=False):
     if basis == "unknown" and o.get("merchant") not in (None, "booking"):
         return "fees?"                  # a fallback total (Agoda DOM, Trip.com text): no breakdown
     return ""
+
+
+def _room_label(o, headline):
+    """room_match text for a ↳ line; names the compared site when it is not the headline offer."""
+    rm = o.get("room_match") or "room not checked"     # .get: results cached by older versions
+    vs = o.get("room_match_vs")
+    if vs and vs != headline:
+        rm = {"same room": f"same room as {vs}",
+              "room may differ": f"room may differ from {vs}'s"}.get(rm, rm)
+    return rm
+
+
+def _offer_line(o, cur, headline):
+    fee = _fee_note(o, cur, short=True)
+    return (f"           ↳ {o['merchant']:<10} {cur} {o['total']:<6}"
+            f" ({o['per_night']}/nt) {o['room_type']}"
+            f"{' ✓cxl' if o.get('free_cancellation') else ''}{' ' + fee if fee else ''}"
+            f" | {_room_label(o, headline)}" + (f": {o['room_name'][:50]}" if o.get("room_name") else ""))
 
 
 def main(argv):
@@ -1830,15 +1929,14 @@ def main(argv):
               f"{sc:>4}({rc_s}) | {km:>7} | {nb[:18]:<18} | {h['name'][:30]:<30} {stars}{lm}{win}")
         if flags:
             print(f"           {h['bed_config'] or h['room_type']:<22} {' · '.join(flags)}")
+        if len(h.get("offers", [])) > 1 and h.get("room_name"):
+            print(f"           room: {h['room_name'][:70]}")
         print(f"           book: {_dated_url(h, res, a.adults, a.rooms, a.children)}")
         print(f"           map:  {_map_url(h, res['city'])}")
         # show every merchant's price for this property when more than one sells it
         if len(h.get("offers", [])) > 1:
             for o in h["offers"][1:]:
-                fee = _fee_note(o, res["currency"], short=True)
-                print(f"           ↳ {o['merchant']:<10} {res['currency']} {o['total']:<6}"
-                      f" ({o['per_night']}/nt) {o['room_type']}"
-                      f"{' ✓cxl' if o['free_cancellation'] else ''}{' ' + fee if fee else ''}")
+                print(_offer_line(o, res["currency"], h["merchant"]))
     legend = ("\nlegend: score(reviews) · ✓cxl=free cancellation · payProp=pay at property · "
               "⚠fewRev=<20 reviews · ⚠new=no track record · ⏳=rooms left\n"
               "        totals as each site states them; Trip.com itemises fees, Agoda fees are estimated, "
@@ -1847,7 +1945,11 @@ def main(argv):
               "fees? = no fee breakdown for this price · +taxes not in price = Booking adds taxes on top")
     if len(res.get("merchants", [])) > 1:
         legend += ("\n        @merchant=cheapest seller · ↳=same property at another merchant · "
-                   "properties on 1 merchant only are NOT cross-verified")
+                   "properties on 1 merchant only are NOT cross-verified\n"
+                   "        ↳ room: same room = names and beds match · room may differ = check the room "
+                   "before you compare prices · room not named = the site's list shows no room name\n"
+                   "        (rooms are compared with the cheapest offer, or with the first site that names "
+                   "its room when the cheapest does not: then the line says which, e.g. same room as tripcom)")
     if a.landmark:
         legend += " · 🎯=walking dist/time to landmark"
     print(legend)

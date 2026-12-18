@@ -20,6 +20,8 @@ every site.
   that you pay at the hotel. The tool adds it to the Trip.com price. Agoda includes fees in its
   price, and the tool estimates the fee from Agoda's own numbers (`≈`, `est.`). Booking.com says
   "includes taxes and fees" but does not itemise them. `💵` marks a fee.
+- **Same room or not.** Each `↳` line says `same room`, `room may differ` or `room not named`, so
+  you do not compare a small room on one site with a large room on another.
 
 ![The same hotel on Booking.com, Agoda and Trip.com](assets/hotel-sites.png)
 
@@ -233,6 +235,7 @@ output.
 | `⚠fewRev` | Fewer than 20 reviews. |
 | `💵 EUR 24 of it due at the hotel` | The price includes this fee, and you pay it at the hotel. |
 | `💵 incl. EUR 27 hotel fees` | The price includes this fee (resort fee or city tax). The site does not say when you pay it. |
+| `same room` / `room may differ` / `room not named` | On a `↳` line: whether the other site sells the same room. |
 | `SELF-TRANSFER` | Separate tickets. A missed connection is not protected. You collect and re-check bags. |
 | `SELF-TRANSFER?` | Probably separate tickets (several airlines, not listed by Google). |
 | `FROM HHN` | The flight leaves from a different airport than the one you asked for. |
@@ -258,6 +261,8 @@ by default. If an airline's own site is hidden, add its domain to `airline_direc
   tool calculates the fee from Agoda's own numbers. In Las Vegas this matched Trip.com's resort fee
   to the cent on 13 of 16 hotels. In Lisbon the Agoda figure is less exact. Booking.com says
   "includes taxes and fees" with no breakdown.
+- **Same-room labels use room names.** Agoda's search list names no room, so its offers show
+  `room not named`. Open the booking page to compare rooms.
 - **The `--private` filter of `hotel_verify.py` uses the hotel name** when a site does not give a
   room type. A hostel that does not use a word such as "hostel" in its name can stay in the list.
 - **Airline fares only means fewer results.** Kiwi.com and Skiplagged sell as agencies, so they

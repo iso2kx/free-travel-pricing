@@ -1,4 +1,4 @@
-"""Offline tests for hotel_verify's fee (all-in total) helpers.
+"""Offline tests for hotel_verify's fee (all-in total) and same-room helpers.
 
 No network, no browser. Run:  py -3.13 -B test_hotel_fees.py
 Prints ALL TESTS PASSED and exits 0, or exits 1 on the first failure.
@@ -104,6 +104,33 @@ def test_agoda_fees():
     assert hv._agoda_fee_parts(_agoda_room(233.92, 80.86)) == (153.06, True)
 
 
+def test_room_match():
+    rm = lambda a, b: hv.room_match({"room_name": a}, {"room_name": b})  # noqa: E731
+    assert rm("Premier Room- Bed Type Assigned At Check In",
+              "Premier Room-Bed Type Assigned At Check-in") == "same room"
+    assert rm("Premier Room with 2 Queen Beds", "Premier King Room") == "room may differ"
+    assert rm("Double Room", "Double Room with Balcony") == "room may differ"
+    assert rm("Deluxe King Room", "Deluxe Room with 1 King Bed") == "same room"
+    assert rm("Run Of House Room", "Run of House Room") == "same room"
+    assert rm("", "Deluxe King Room") == "room not named"
+    assert rm("Deluxe King Room", "") == "room not named"
+    assert hv.room_match({}, {"room_name": "Deluxe King Room"}) == "room not named"
+    # "Fully accessible" must not read as a full bed
+    assert rm("Fully Accessible King Room", "King Room Fully Accessible") == "same room"
+    # plural bed names: "2 Queens" is two queen beds
+    assert rm("Deluxe 2 Queens Non-Smoking", "Deluxe Room 2 Queen Beds") == "same room"
+    # the separate bed line counts (Booking: name "Room Type Assigned on Arrival" + "1 king bed")
+    assert hv.room_match({"room_name": "Standard Room", "bed_config": "2 queen beds"},
+                         {"room_name": "Standard Room", "bed_config": "1 king bed"}) == "room may differ"
+    # F4: bedroom counts and smoking are not stop words
+    assert rm("One-Bedroom Apartment", "Two-Bedroom Apartment") == "room may differ"
+    assert rm("1 Bedroom Apartment", "2 Bedroom Apartment") == "room may differ"
+    assert rm("One-Bedroom Apartment", "1-Bedroom Apartment") == "same room"
+    assert rm("Deluxe King Room Smoking", "Deluxe King Room Non-Smoking") == "room may differ"
+    assert rm("Deluxe King Room Non-Smoking", "Deluxe King Room Nonsmoking") == "same room"
+    assert rm("Deluxe King Room Non-Smoking", "Deluxe King Room") == "same room"   # one side silent
+
+
 def test_tripcom_rows_all_in():
     hotel = {
         "hotelInfo": {"summary": {"hotelId": 2027},
@@ -143,8 +170,120 @@ def test_tripcom_rows_all_in():
     assert hv._tripcom_rows([hotel], 3, "USD")[0]["price"] == "1607.50"
 
 
+# ---- grouping, room_match wiring and the 💵 printout (Lisbon-like rows) ----
+
+CITY = "Lisbon, Portugal"
+
+
+def _rows():
+    """Agoda cheapest (no room name, estimated fee), Trip.com itemised, Booking with a room name."""
+    agoda = {"name": "Secret Patio Hotel", "price": "131.00", "score": "8.8 | 640 reviews",
+             "href": "https://www.agoda.com/secret-patio", "_hotel_fees": 27.0, "_fees_basis": "derived",
+             "_lat": 38.71, "_lon": -9.14}
+    trip = {"name": "Secret Patio Hotel", "price": "160.00", "score": "8.9 | 300 reviews", "unit": "Double Room",
+            "href": "https://www.trip.com/hotels/detail/?hotelId=1", "_room_name": "Double Room",
+            "_due_at_hotel": 24.0, "_fee_items": ["City tax"], "_fees_basis": "itemised"}
+    book = {"name": "Secret Patio Hotel", "price": "€ 175", "score": "8.7 | 512 reviews",
+            "unit": "Double Room | 1 double bed", "taxes": "Includes taxes and fees",
+            "href": "https://www.booking.com/hotel/pt/secret-patio.html"}
+    book_taxed = {"name": "Casa Azul", "price": "€ 150", "score": "8.5 | 210 reviews",
+                  "unit": "Twin Room | 2 twin beds", "taxes": "+ € 24 taxes and charges",
+                  "href": "https://www.booking.com/hotel/pt/casa-azul.html"}
+    out = []
+    out += hv._normalise([agoda], "agoda", CITY, 3, "EUR")
+    out += hv._normalise([trip], "tripcom", CITY, 3, "EUR")
+    out += hv._normalise([book, book_taxed], "booking", CITY, 3, "EUR")
+    return out
+
+
+def test_group_offers_room_match_vs():
+    rows = _rows()
+    by_m = {(r["merchant"], r["name"]): r for r in rows}
+    assert by_m[("booking", "Secret Patio Hotel")]["fees_basis"] == "unknown"
+    assert not by_m[("booking", "Secret Patio Hotel")].get("taxes_excluded")
+    assert by_m[("booking", "Casa Azul")]["taxes_excluded"] and by_m[("booking", "Casa Azul")]["taxes_extra"] == 24.0
+    hotels = hv._group_offers(rows)
+    assert [h["name"] for h in hotels] == ["Secret Patio Hotel", "Casa Azul"], [h["name"] for h in hotels]
+    sp = hotels[0]
+    assert sp["merchant"] == "agoda" and sp["total"] == 131 and sp["cross_verified"]
+    assert sp["beats_next_by"] == 29 and sp["price_spread"] == 44
+    offs = {o["merchant"]: o for o in sp["offers"]}
+    assert [o["merchant"] for o in sp["offers"]] == ["agoda", "tripcom", "booking"]
+    # headline offer: nothing to compare with
+    assert offs["agoda"]["room_match"] is None and offs["agoda"]["room_match_vs"] is None
+    assert offs["agoda"]["fees_basis"] == "derived" and offs["agoda"]["hotel_fees"] == 27.0
+    # Agoda names no room, so Trip.com (the first that does) is the reference: it is compared with
+    # the headline (room not named), and Booking is compared with Trip.com, NOT with Agoda
+    assert offs["tripcom"]["room_match"] == "room not named" and offs["tripcom"]["room_match_vs"] == "agoda"
+    assert offs["booking"]["room_match"] == "same room" and offs["booking"]["room_match_vs"] == "tripcom"
+    assert offs["tripcom"]["fees_basis"] == "itemised" and offs["tripcom"]["due_at_hotel"] == 24.0
+    assert offs["booking"]["fees_basis"] == "unknown"
+    assert hotels[1]["offers"][0]["taxes_excluded"] is True
+    # when the headline names its room, everything is compared with the headline
+    trip_cheap = [dict(r, total=120) if r["merchant"] == "tripcom" else r for r in rows]
+    sp2 = hv._group_offers(trip_cheap)[0]
+    assert sp2["merchant"] == "tripcom"
+    assert {o["merchant"]: o["room_match_vs"] for o in sp2["offers"]} == {
+        "tripcom": None, "agoda": "tripcom", "booking": "tripcom"}
+
+
+def test_fee_and_room_rendering():
+    hotels = hv._group_offers(_rows())
+    sp = hotels[0]
+    offs = {o["merchant"]: o for o in sp["offers"]}
+    # Agoda's fee is an estimate, labelled as such
+    assert hv._fee_note(sp, "EUR") == "💵 incl. ≈EUR 27 fees (est.)", hv._fee_note(sp, "EUR")
+    assert hv._fee_note(offs["agoda"], "EUR", short=True) == "💵incl. ≈27 fees (est.)"
+    # Trip.com's is itemised
+    assert hv._fee_note(offs["tripcom"], "EUR") == "💵 EUR 24 of it due at the hotel (City tax)"
+    # Booking: no per-row noise; the legend explains it. Taxes added on top are said
+    assert hv._fee_note(offs["booking"], "EUR") == ""
+    assert hv._fee_note(hotels[1], "EUR") == "+EUR 24 taxes not in price"
+    # an Agoda/Trip.com fallback total says it has no breakdown
+    assert hv._fee_note({"merchant": "agoda", "fees_basis": "unknown"}, "EUR") == "fees?"
+    line = hv._offer_line(offs["booking"], "EUR", sp["merchant"])
+    assert "same room as tripcom: Double Room" in line, line
+    line = hv._offer_line(offs["tripcom"], "EUR", sp["merchant"])
+    assert "💵24 at hotel" in line and "| room not named: Double Room" in line, line
+    # an offer cached by an older version has no room_match key: no KeyError
+    assert hv._room_label({"merchant": "booking"}, "agoda") == "room not checked"
+    assert "room not checked" in hv._offer_line({"merchant": "booking", "total": 1, "per_night": 1,
+                                                  "room_type": "?"}, "EUR", "agoda")
+
+
+def _fake_result():
+    hotels = hv._group_offers(_rows())
+    return {"city": CITY, "checkin": "2027-04-14", "checkout": "2027-04-17", "nights": 3, "currency": "EUR",
+            "count": len(hotels), "hotels": hotels, "merchants": ["booking", "agoda", "tripcom"],
+            "per_merchant": {"agoda": {"count": 1, "cheapest": 131}, "tripcom": {"count": 1, "cheapest": 160},
+                             "booking": {"count": 2, "cheapest": 150}}}
+
+
+def test_main_printout():
+    """main() end to end with verify() stubbed: the 💵 flags, ↳ lines and legend as printed."""
+    buf = io.StringIO()
+    with _patched(hv, verify=lambda *a, **k: _fake_result()), contextlib.redirect_stdout(buf):
+        assert hv.main([CITY, "2027-04-14", "2027-04-17", "--adults", "2"]) == 0
+    out = buf.getvalue()
+    assert "💵 incl. ≈EUR 27 fees (est.)" in out, out
+    assert "↳ tripcom    EUR 160" in out and "💵24 at hotel | room not named: Double Room" in out, out
+    assert "↳ booking    EUR 175" in out and "| same room as tripcom: Double Room" in out, out
+    assert "+EUR 24 taxes not in price" in out, out
+    assert "ALL-IN" not in out
+    assert ("totals as each site states them; Trip.com itemises fees, Agoda fees are estimated, "
+            "Booking.com does not itemise; city tax may be counted differently") in out, out
+    # --json exposes fees_basis per row and per offer
+    buf = io.StringIO()
+    with _patched(hv, verify=lambda *a, **k: _fake_result()), contextlib.redirect_stdout(buf):
+        hv.main([CITY, "2027-04-14", "2027-04-17", "--adults", "2", "--json"])
+    j = json.loads(buf.getvalue())
+    assert j["hotels"][0]["fees_basis"] == "derived"
+    assert [o["fees_basis"] for o in j["hotels"][0]["offers"]] == ["derived", "itemised", "unknown"]
+
+
 def main():
-    tests = [test_money, test_trip_fees, test_agoda_fees, test_tripcom_rows_all_in]
+    tests = [test_money, test_trip_fees, test_agoda_fees, test_room_match, test_tripcom_rows_all_in,
+             test_group_offers_room_match_vs, test_fee_and_room_rendering, test_main_printout]
     failed = 0
     for t in tests:
         try:
