@@ -104,6 +104,36 @@ def test_agoda_fees():
     assert hv._agoda_fee_parts(_agoda_room(233.92, 80.86)) == (153.06, True)
 
 
+def _agoda_prop(name, room):
+    return {"content": {"informationSummary": {"displayName": name, "geoInfo": {"latitude": 38.71, "longitude": -9.14}},
+                        "reviews": {"cumulative": {"score": 8.6, "reviewCount": 900}}},
+            "pricing": {"offers": [{"roomOffers": [{"room": room}]}]}}
+
+
+def test_agoda_rows_fees_basis():
+    """Agoda GraphQL rows: fees_basis 'derived' only when the total is perBook.inclusive and the fee is
+    computable; any fallback total is 'unknown' and carries no fee figure."""
+    fallback = {"pricing": [{"price": {"perRoomPerNight": {"inclusive": {"display": 80.0}}}}]}
+    payload = {"data": {"citySearch": {"properties": [
+        _agoda_prop("Fee Hotel", _agoda_room(160.0, 133.0, 120.0)),
+        _agoda_prop("No Fee Hotel", _agoda_room(150.0, 150.0, 130.0)),
+        _agoda_prop("Nightly Only Hotel", fallback)]}}}
+
+    def fake_cdp(method, params=None):
+        return {"result": {"result": {"value": json.dumps(payload)}}}
+    rows, err = hv._agoda_graphql_rows("Lisbon, Portugal", "2027-04-14", "2027-04-17", "EUR", 2, 1, 0,
+                                       None, 2075, 3, cdp=fake_cdp)
+    assert err is None, err
+    by = {r["name"]: r for r in rows}
+    assert by["Fee Hotel"]["_fees_basis"] == "derived" and by["Fee Hotel"]["_hotel_fees"] == 27.0
+    assert by["No Fee Hotel"]["_fees_basis"] == "derived" and by["No Fee Hotel"]["_hotel_fees"] is None
+    assert by["Nightly Only Hotel"]["_fees_basis"] == "unknown" and by["Nightly Only Hotel"]["_hotel_fees"] is None
+    assert by["Nightly Only Hotel"]["price"] == "240.00"
+    n = {r["name"]: r for r in hv._normalise(rows, "agoda", "Lisbon, Portugal", 3, "EUR")}
+    assert n["Fee Hotel"]["fees_basis"] == "derived" and n["Fee Hotel"]["hotel_fees"] == 27.0
+    assert n["Nightly Only Hotel"]["fees_basis"] == "unknown"
+
+
 def test_room_match():
     rm = lambda a, b: hv.room_match({"room_name": a}, {"room_name": b})  # noqa: E731
     assert rm("Premier Room- Bed Type Assigned At Check In",
@@ -281,9 +311,68 @@ def test_main_printout():
     assert [o["fees_basis"] for o in j["hotels"][0]["offers"]] == ["derived", "itemised", "unknown"]
 
 
+def test_verify_offline():
+    """verify() with the scrapers stubbed: schema in the cache key, grouping, and a failing check-in
+    step leaves the hotel 'unchecked' (F7) instead of looking clean."""
+    rows = _rows()
+    keys = []
+
+    def fake_scrape(m, *a, **k):
+        return [r for r in rows if r["merchant"] == m], None, f"https://{m}.example/"
+
+    def boom(url, cdp):
+        raise RuntimeError("page failed")
+
+    class _Resp:
+        def read(self):
+            return b'{"Browser": "Chrome"}'
+    class _Sock:
+        def close(self):
+            pass
+    with _patched(hv, _scrape_merchant=fake_scrape, _checkin_info=boom, _port=lambda p: 1,
+                  _attach=lambda *a, **k: ({"id": "t"}, _Sock(), lambda *a: {}),
+                  _close_tab=lambda *a: None), \
+         _patched(hv.urllib.request, urlopen=lambda *a, **k: _Resp()), \
+         _patched(_common, cache_get=lambda key, ttl=0: keys.append(key), cache_set=lambda *a: None):
+        res = hv.verify(CITY, "2027-04-14", "2027-04-17", "EUR", adults=2, merchants=("all",),
+                        arrive="20:00", cache_ttl=60)
+    assert keys and keys[0][1] == hv._RESULT_SCHEMA, keys
+    sp = res["hotels"][0]
+    assert sp["name"] == "Secret Patio Hotel" and sp["merchant"] == "agoda"
+    assert {o["merchant"]: o["room_match_vs"] for o in sp["offers"]} == {
+        "agoda": None, "tripcom": "agoda", "booking": "tripcom"}
+    # the check-in read raised for the Booking-listed hotels: they say so, they do not look clean
+    for h in res["hotels"]:
+        assert h["lockout"] == "unchecked" and h["checkin_note"] == "check failed", h
+
+
+def test_agoda_error_keeps_cause():
+    def no_tab(*a, **k):
+        raise RuntimeError("no browser tab")
+    hv._AGODA_CITY_CACHE.pop(CITY.lower(), None)
+    with _patched(hv, _attach=no_tab):
+        rows, err, url = hv._scrape_merchant("agoda", CITY, "2027-04-14", "2027-04-17", "EUR", 2, 1, 0,
+                                             "", 3, 1, False)
+    assert rows == [] and "RuntimeError: no browser tab" in err and "city-id" in err, err
+
+
+def test_per_hotel_logs():
+    seen = []
+
+    def fn(h, get_cdp):
+        seen.append(h["name"])
+        if h["name"] == "B":
+            raise ValueError("bad")
+    msgs = []
+    with _patched(hv, _dbg=msgs.append):
+        hv._per_hotel([{"name": "A"}, {"name": "B"}, {"name": "C"}], fn, port=1, workers=1)
+    assert seen == ["A", "B", "C"] and len(msgs) == 1 and "'B'" in msgs[0] and "ValueError" in msgs[0], msgs
+
+
 def main():
-    tests = [test_money, test_trip_fees, test_agoda_fees, test_room_match, test_tripcom_rows_all_in,
-             test_group_offers_room_match_vs, test_fee_and_room_rendering, test_main_printout]
+    tests = [test_money, test_trip_fees, test_agoda_fees, test_agoda_rows_fees_basis, test_room_match,
+             test_tripcom_rows_all_in, test_group_offers_room_match_vs, test_fee_and_room_rendering,
+             test_main_printout, test_verify_offline, test_agoda_error_keeps_cause, test_per_hotel_logs]
     failed = 0
     for t in tests:
         try:

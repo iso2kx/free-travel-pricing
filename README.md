@@ -123,6 +123,9 @@ slowly.
 ### Optional: browser tools
 
 `hotel_verify.py` and `tripcom_value.py` read hotel pages in a real browser. They do not log in.
+`hotel_verify.py` opens the three sites at the same time, in up to 6 tabs. A search takes about
+65 to 75 seconds (Las Vegas and Lisbon, 18 Dec 2026). Results with a missing or near-empty site
+are not cached, so the next run tries again.
 `scripts/browser.py` finds a browser in this order:
 
 1. The address in `FTP_CDP_URL`, for example `9222`.

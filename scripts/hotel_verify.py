@@ -36,7 +36,9 @@ PRIV = re.compile(r"private|double|twin|single|studio|apartment|suite|triple|fam
 
 
 def _ws(page, port):
-    path = page["webSocketDebuggerUrl"].split(str(port), 1)[1]
+    # take the path from "/devtools/": the /json/new reply can carry "ws://localhost/devtools/page/<id>"
+    # with NO port (Chrome 157, 18 Dec 2026), and splitting on the port then raised IndexError
+    path = "/devtools/" + page["webSocketDebuggerUrl"].split("/devtools/", 1)[1]
     s = socket.create_connection(("127.0.0.1", port), timeout=20)
     k = base64.b64encode(os.urandom(16)).decode()
     s.sendall((f"GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
@@ -54,26 +56,30 @@ _REUSE_URL_TAG = "about:blank#ftp-hotel-verify"
 def _close_tab(tab_id, port):
     """Close a CDP tab by id (best-effort)."""
     try:
-        req = urllib.request.Request(f"http://localhost:{port}/json/close/{tab_id}", method="GET")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/json/close/{tab_id}", method="GET")
         req.add_header("Host", "localhost")
         urllib.request.urlopen(req, timeout=5).read()
     except Exception:
         pass
 
 
-def _open_or_reuse_tab(port):
+def _open_or_reuse_tab(port, fresh=False):
     """Return (tab_dict, created_bool). Reuse our tagged scratch tab if it's still
     open; otherwise open a fresh one tagged so the next call reuses it. This stops
     the tab-leak where every call spawned a new tab that never got closed."""
-    try:
-        targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
-        for t in targets:
-            if t.get("type") == "page" and t.get("url", "").endswith("#ftp-hotel-verify"):
-                return t, False
-    except Exception:
-        pass
+    if fresh:       # concurrent merchants: each gets its own tab, never the shared one
+        _tag = _REUSE_URL_TAG + "-par"
+    else:
+        _tag = _REUSE_URL_TAG
+        try:
+            targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5))
+            for t in targets:
+                if t.get("type") == "page" and t.get("url", "").endswith("#ftp-hotel-verify"):
+                    return t, False
+        except Exception:
+            pass
     req = urllib.request.Request(
-        f"http://localhost:{port}/json/new?{urllib.parse.quote(_REUSE_URL_TAG, safe='#:/?=')}",
+        f"http://127.0.0.1:{port}/json/new?{urllib.parse.quote(_tag, safe='#:/?=')}",
         method="PUT")
     req.add_header("Host", "localhost")
     tab = json.load(urllib.request.urlopen(req, timeout=8))
@@ -106,6 +112,108 @@ def _mk(s):
             if x.get("id") == st["id"]:
                 return x
     return cdp
+
+
+def _attach(port, fresh=False):
+    """Open (or reuse) a tab and connect a CDP session to it: (tab, socket, cdp). Each call returns
+    its own websocket and request-id counter, so sessions are safe to use from separate threads."""
+    tab, _c = _open_or_reuse_tab(port, fresh=fresh)
+    if not fresh:
+        time.sleep(1)
+        tab = next((t for t in json.load(urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
+    s = _ws(tab, port)
+    cdp = _mk(s)
+    if fresh:
+        # Parallel tabs are background tabs: Chrome throttles them, and lazy-loaded hotel cards
+        # stop arriving on scroll (Las Vegas, 18 Dec 2026: Booking 19 hotels in parallel vs 36
+        # alone). Tell each tab it is focused and active. This does not steal the user's focus.
+        for m, prm in (("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+                       ("Page.setWebLifecycleState", {"state": "active"})):
+            try:
+                cdp(m, prm)
+            except Exception:
+                pass
+    return tab, s, cdp
+
+
+def _per_hotel(items, fn, port, workers=3):
+    """Run fn(item, get_cdp) for each item over up to `workers` threads, each with its own lazily
+    opened tab + websocket (opened only if fn calls get_cdp(), closed when its share is done)."""
+    items = list(items)
+    if not items:
+        return
+
+    def work(chunk):
+        box = {}
+
+        def get_cdp():
+            if "cdp" not in box:
+                box["tab"], box["s"], box["cdp"] = _attach(port, fresh=True)
+            return box["cdp"]
+        try:
+            for it in chunk:
+                try:
+                    fn(it, get_cdp)
+                except Exception as e:      # one hotel failing must not drop the others
+                    who = it.get("name") if isinstance(it, dict) else it
+                    _dbg(f"{getattr(fn, '__name__', 'per-hotel step')} failed for {who!r}: "
+                         f"{type(e).__name__}: {e}")
+        finally:
+            if box.get("s"):
+                box["s"].close()
+                _close_tab(box["tab"]["id"], port)
+    n = max(1, min(workers, len(items)))
+    chunks = [items[i::n] for i in range(n)]
+    if n == 1:
+        work(chunks[0]); return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        list(ex.map(work, chunks))
+
+
+def _ev(cdp, expr, await_promise=False):
+    """Runtime.evaluate returning the value (None when the page is mid-navigation or errors)."""
+    p = {"expression": expr, "returnByValue": True}
+    if await_promise:
+        p["awaitPromise"] = True
+    try:
+        return cdp("Runtime.evaluate", p).get("result", {}).get("result", {}).get("value")
+    except Exception:
+        return None
+
+
+def _wait_for(fn, timeout, interval=0.3):
+    """Call fn() now, then every `interval` s until it returns truthy or `timeout` s pass. Returns the last value."""
+    end = time.time() + timeout
+    while True:
+        v = fn()
+        if v or time.time() >= end:
+            return v
+        time.sleep(interval)
+
+
+def _wait_origin_ready(cdp, host, timeout):
+    """Wait until the tab shows a page on `host` whose DOM has loaded (cookies/state a same-origin
+    fetch needs). Replaces fixed 7-9 s sleeps after navigating to a site's home page."""
+    js = ("(()=>location.hostname.indexOf(%s)>=0 && (document.readyState==='complete' || "
+          "(document.readyState==='interactive' && document.cookie.length>0)))()" % json.dumps(host))
+    return bool(_wait_for(lambda: _ev(cdp, js) is True, timeout))
+
+
+def _wait_stable(cdp, expr, timeout, interval=0.3, need=2, min_wait=0.6):
+    """Poll expr (JS returning a JSON-able signature, e.g. scrollHeight+card count) until it is
+    unchanged across `need` consecutive comparisons or `timeout` s pass. Returns the last value."""
+    t0 = time.time()
+    prev, same = None, 0
+    while True:
+        v = _ev(cdp, expr)
+        same = same + 1 if (v is not None and v == prev) else 0
+        prev = v
+        el = time.time() - t0
+        if (same >= need and el >= min_wait) or el >= timeout:
+            return v
+        time.sleep(interval)
 
 
 SCRAPE = r"""
@@ -289,7 +397,7 @@ def _agoda_headers():
 
 
 def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, children,
-                        port, city_id, nights):
+                        port, city_id, nights, cdp=None, fresh=False):
     """Query Agoda's own POST /graphql/search (operation `citySearch`) from inside a
     CDP tab, and parse the structured payload.
 
@@ -344,14 +452,12 @@ def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, childr
         return [], f"GraphQL template shape changed, cannot re-template: {e}"
 
     s = tab = None
+    own_tab = cdp is None       # a caller that already has an agoda.com tab open passes its cdp in
     try:
-        tab, _c = _open_or_reuse_tab(port)
-        time.sleep(1)
-        page = next((t for t in json.load(urllib.request.urlopen(
-            f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
-        s = _ws(page, port); cdp = _mk(s)
-        cdp("Page.navigate", {"url": "https://www.agoda.com/"})
-        time.sleep(9)
+        if own_tab:
+            tab, s, cdp = _attach(port, fresh)
+            cdp("Page.navigate", {"url": "https://www.agoda.com/"})
+            _wait_origin_ready(cdp, "agoda.com", 9)     # was a blind sleep(9)
         js = ("(async()=>{try{const r=await fetch('/graphql/search',{method:'POST',"
               "headers:" + json.dumps(_agoda_headers()) + ","
               "body:" + json.dumps(json.dumps(body, separators=(",", ":"))) + "});"
@@ -364,7 +470,7 @@ def _agoda_graphql_rows(city, checkin, checkout, currency, adults, rooms, childr
     except Exception as e:
         return [], f"CDP/GraphQL call failed: {e}"
     finally:
-        if s:
+        if own_tab and s:
             s.close()
             if tab:
                 _close_tab(tab["id"], port)
@@ -922,20 +1028,16 @@ def _tripcom_rows(hotels, nights, currency):
 
 
 def _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children, nights,
-                    port, private_only=False, min_score=None, max_pages=8, max_km=None):
+                    port, private_only=False, min_score=None, max_pages=8, max_km=None, fresh=False):
     """Drive trip.com list page in the CDP tab; returns (rows, err, url). Never raises."""
     s = tab = None
     url = ""
     try:
-        tab, _c = _open_or_reuse_tab(port)
-        time.sleep(1)
-        page = next((t for t in json.load(urllib.request.urlopen(
-            f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
-        s = _ws(page, port); cdp = _mk(s)
+        tab, s, cdp = _attach(port, fresh)
         cdp("Page.enable", {})
         cdp("Page.addScriptToEvaluateOnNewDocument", {"source": _TRIPCOM_HOOK})
         cdp("Page.navigate", {"url": f"https://www.trip.com/hotels/?locale={_locale()}&curr={currency}"})
-        time.sleep(7)
+        _wait_origin_ready(cdp, "trip.com", 7)          # was a blind sleep(7)
         cid, centre = _tripcom_city_id(city, cdp)
         if not cid:
             return [], f"could not resolve Trip.com city id for {city!r}", ""
@@ -948,7 +1050,6 @@ def _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children, 
         ssr = None
         deadline = time.time() + 40
         while time.time() < deadline:
-            time.sleep(3)
             r = cdp("Runtime.evaluate", {"expression": (
                 "(()=>{try{const d=window.__NEXT_DATA__.props.pageProps.initListData;"
                 "return JSON.stringify({h:d.hotelList||[],c:(d.hotelListAddtionInfo||{}).hotelTotalCount,"
@@ -958,31 +1059,50 @@ def _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children, 
             if v:
                 ssr = json.loads(v)
                 break
+            time.sleep(0.4)             # check at once, then poll (was: sleep 3 s before every check)
         if ssr is None:
             return [], "Trip.com list page never rendered __NEXT_DATA__ (bot wall or layout change)", url
         if ssr.get("city") and int(ssr["city"]) != int(cid):
             return [], f"Trip.com returned city {ssr['city']} for requested {cid} -- refusing to mislabel", url
         # scroll pages 2-3, then click the real "Show more" for the rest
         pages = 1
+        _tcl_n = lambda: json.loads(_ev(cdp, "JSON.stringify((window.__tcl||[]).length)") or "0")
+        _more = lambda: json.loads(_ev(cdp, _TRIPCOM_MORE_JS) or '{"ok":0}')
+        stalls = 0
+        # The SSR payload exists before the page is interactive. Scrolling before the hotel cards render
+        # loads nothing and shows no "Show more", so three quick stalls ended the list at page 1
+        # (Lisbon, 18 Dec 2026: 9 hotels instead of 29 in 2 of 4 runs). Wait for the cards first, and
+        # never treat the list as complete within the first 6 s of paging.
+        _wait_for(lambda: (_ev(cdp, "document.querySelectorAll('.hotel-card').length") or 0) > 0, 15, 0.3)
+        t_paging = time.time()
         for _ in range(max_pages + 2):
             if pages >= max_pages:
                 break
+            n0 = _tcl_n()
             cdp("Runtime.evaluate", {"expression": "window.scrollTo(0,document.body.scrollHeight)"})
-            time.sleep(2)
-            b = json.loads(cdp("Runtime.evaluate", {"expression": _TRIPCOM_MORE_JS,
-                                                    "returnByValue": True})["result"]["result"]["value"])
+            # wait (was sleep 2) until the page stops growing: the tcl page count, the rendered cards and
+            # the scroll height unchanged across 3 reads. Clicking "Show more" while an auto-loaded page
+            # is still in flight lost a page in testing.
+            _wait_stable(cdp, "JSON.stringify([(window.__tcl||[]).length,document.querySelectorAll('.hotel-card').length,"
+                              "document.body.scrollHeight])", 4.0, 0.3, need=3, min_wait=1.5)
+            b = _more()
             if b.get("ok"):
-                time.sleep(0.8)
-                b2 = json.loads(cdp("Runtime.evaluate", {"expression": _TRIPCOM_MORE_JS,
-                                                         "returnByValue": True})["result"]["result"]["value"])
+                time.sleep(0.25)        # scrollIntoView moved the layout: re-measure (was sleep 0.8)
+                b2 = _more()
                 b = b2 if b2.get("ok") else b
+                n1 = _tcl_n()
                 for t in ("mousePressed", "mouseReleased"):
                     cdp("Input.dispatchMouseEvent", {"type": t, "x": b["x"], "y": b["y"],
                                                      "button": "left", "clickCount": 1})
-                time.sleep(2.5)
-            n = json.loads(cdp("Runtime.evaluate", {"expression": "JSON.stringify((window.__tcl||[]).length)",
-                                                    "returnByValue": True})["result"]["result"]["value"])
+                _wait_for(lambda: _tcl_n() > n1 or not _more().get("ok"), 2.5, 0.25)  # was sleep 2.5
+            n = _tcl_n()
             pages = 1 + n
+            if n == n0 and not b.get("ok"):
+                stalls += 1
+                if stalls >= 3 and time.time() - t_paging >= 6:  # nothing new, no button: list complete
+                    break
+            else:
+                stalls = 0
         r = cdp("Runtime.evaluate", {"expression": "JSON.stringify(window.__tcl||[])", "returnByValue": True})
         extra = []
         for raw in json.loads(r["result"]["result"]["value"] or "[]"):
@@ -1021,7 +1141,7 @@ def _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children, 
 _AGODA_CITY_CACHE = {}
 
 
-def _agoda_city_id(city, port, cdp=None):
+def _agoda_city_id(city, port, cdp=None, fresh=False):
     """Resolve Agoda's numeric city id via their own autocomplete endpoint.
 
     Agoda's /search page HARD-REQUIRES a numeric ?city=<id>. A free-text
@@ -1038,12 +1158,9 @@ def _agoda_city_id(city, port, cdp=None):
     s = tab = None
     try:
         if own_tab:
-            tab, _c = _open_or_reuse_tab(port)
-            time.sleep(1)
-            page = next((t for t in json.load(urllib.request.urlopen(
-                f"http://localhost:{port}/json", timeout=5)) if t["id"] == tab["id"]), tab)
-            s = _ws(page, port); cdp = _mk(s)
-            cdp("Page.navigate", {"url": "https://www.agoda.com/"}); time.sleep(9)
+            tab, s, cdp = _attach(port, fresh)
+            cdp("Page.navigate", {"url": "https://www.agoda.com/"})
+            _wait_origin_ready(cdp, "agoda.com", 9)     # was a blind sleep(9)
         js = ("(async()=>{try{const r=await fetch('/api/cronos/search/GetUnifiedSuggestResult"
               "/3/1/1/0/en-us/?searchText=" + urllib.parse.quote(city) + "&origin=" + _origin() + "',"
               "{headers:{accept:'application/json'}});const j=await r.json();"
@@ -1252,9 +1369,15 @@ def _hotel_coords(url, cdp, cache_ttl=2592000):
     if hit is not None:
         return tuple(hit) if hit else None
     try:
-        cdp("Page.navigate", {"url": url}); time.sleep(6)
-        r = cdp("Runtime.evaluate", {"expression": _COORD_JS, "returnByValue": True})
-        val = (r.get("result", {}).get("result", {}).get("value") or "").strip()
+        before = _ev(cdp, "location.href")
+        cdp("Page.navigate", {"url": url})
+        def _co():
+            # ignore the previous page still showing while the new one commits
+            if _ev(cdp, "location.href") == before or _ev(cdp, "document.readyState") == "loading":
+                return None
+            v = _ev(cdp, _COORD_JS)
+            return v if isinstance(v, str) and "," in v else None
+        val = (_wait_for(_co, 6, 0.3) or "").strip()      # poll for the coordinates (was sleep 6)
         if "," in val:
             lat, lon = [float(x) for x in val.split(",")[:2]]
             cache_set(key, [lat, lon])
@@ -1287,9 +1410,16 @@ def _checkin_info(url, cdp, cache_ttl=604800):
         return hit or None
     info = None
     try:
-        cdp("Page.navigate", {"url": url}); time.sleep(6)
-        r = cdp("Runtime.evaluate", {"expression": _CHECKIN_JS, "returnByValue": True})
-        info = json.loads(r.get("result", {}).get("result", {}).get("value") or "null")
+        before = _ev(cdp, "location.href")
+        cdp("Page.navigate", {"url": url})
+        def _ci():
+            if _ev(cdp, "location.href") == before or _ev(cdp, "document.readyState") == "loading":
+                return None
+            v = json.loads(_ev(cdp, _CHECKIN_JS) or "null")
+            return v if v and v.get("window") else None
+        # poll for the Check-in field for up to 6 s (was a blind sleep 6). No field by then: return None
+        # (lockout "?") and cache nothing, so the next run reads the page again
+        info = _wait_for(_ci, 6, 0.3)
     except Exception:
         pass
     if info and info.get("window"):
@@ -1474,65 +1604,105 @@ def _normalise(raw, merchant, city, nights, currency=None):
 
 def _scrape_merchant(merchant, city, checkin, checkout, currency, adults, rooms,
                      children, nflt, nights, port, keep_tab, private_only=False, min_score=None,
-                     max_km=None):
+                     max_km=None, fresh=False):
     """Drive one merchant in the CDP browser and return parsed rows (never raises)."""
     spec = MERCHANTS[merchant]
     kw = {}
+    gerr = None
     if merchant == "tripcom":
         return _tripcom_scrape(city, checkin, checkout, currency, adults, rooms, children,
                                nights, port, private_only=private_only, min_score=min_score,
-                               max_km=max_km)
+                               max_km=max_km, fresh=fresh)
     if merchant == "agoda":
-        cid = _agoda_city_id(city, port)
+        # one agoda.com tab for both the city-id lookup and the GraphQL call (was two tabs, each
+        # with its own blind 9 s home-page wait)
+        cid = _AGODA_CITY_CACHE.get(city.strip().lower())
+        graw = gerr = None
+        a_tab = a_s = None
+        try:
+            a_tab, a_s, a_cdp = _attach(port, fresh)
+            a_cdp("Page.navigate", {"url": "https://www.agoda.com/"})
+            _wait_origin_ready(a_cdp, "agoda.com", 9)
+            cid = cid or _agoda_city_id(city, port, a_cdp)
+            if cid:
+                # Preferred path: Agoda's own GraphQL endpoint. Richer (room size, tax-exclusive
+                # rate, availability counts) and ~3x the inventory of the rendered page.
+                # Falls back to DOM scraping if the endpoint or the template drifts.
+                graw, gerr = _agoda_graphql_rows(city, checkin, checkout, currency, adults,
+                                                 rooms, children, port, cid, nights, cdp=a_cdp)
+        except Exception as e:
+            gerr = f"{type(e).__name__}: {e}"
+        finally:
+            if a_s:
+                a_s.close()
+            if a_tab:
+                _close_tab(a_tab["id"], port)
         if not cid:
+            if gerr:        # the agoda.com tab itself failed (attach/navigate): report that error
+                return [], f"Agoda failed before the city-id lookup: {gerr}", ""
             return [], ("could not resolve Agoda numeric city id for %r — their /search "
                         "redirects to the homepage without it" % city), ""
         kw["city_id"] = cid
-        # Preferred path: Agoda's own GraphQL endpoint. Richer (room size, tax-exclusive
-        # rate, availability counts) and ~3x the inventory of the rendered page.
-        # Falls back to DOM scraping if the endpoint or the template drifts.
-        graw, gerr = _agoda_graphql_rows(city, checkin, checkout, currency, adults,
-                                         rooms, children, port, cid, nights)
         if graw:
             gr = _normalise(graw, merchant, city, nights, currency)
             return gr, None, f"https://www.agoda.com/graphql/search [citySearch cityId={cid}]"
         _dbg(f"agoda graphql fell back to DOM: {gerr}")
     url = spec["url"](city, checkin, checkout, currency, adults, rooms, children, nflt, **kw)
-    tab, created = _open_or_reuse_tab(port)
-    time.sleep(1)
-    page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
-                 if t["id"] == tab["id"]), tab)
-    s = _ws(page, port); cdp = _mk(s)
+    tab, s, cdp = _attach(port, fresh)
     rows, err = [], None
     try:
         cdp("Page.navigate", {"url": url})
         # poll for cards instead of sleeping blindly; bail out early if the merchant
         # bounced us somewhere else (Agoda 302s to / when the search is malformed)
         probe = spec.get("ready_js")
+        want_host = urllib.parse.urlparse(url).hostname or ""
+        want_host = ".".join(want_host.split(".")[-2:])      # booking.com / agoda.com
+        card_js = "JSON.stringify({n:%s,h:location.pathname,d:location.hostname,y:document.scrollingElement.scrollHeight})" % (probe or "0")
         deadline = time.time() + spec.get("max_wait", 45)
         settled = False
-        while time.time() < deadline:
-            time.sleep(3)
-            chk = cdp("Runtime.evaluate", {
-                "expression": "JSON.stringify({n:%s,h:location.pathname})" % (probe or "0"),
-                "returnByValue": True})
+        prev_n = prev_y = None
+        while True:                     # check at once, then every 0.4 s (was: sleep 3 s first)
             try:
-                st = json.loads(chk["result"]["result"]["value"])
+                st = json.loads(_ev(cdp, card_js) or "null") or {}
             except Exception:
-                continue
-            if merchant == "agoda" and st.get("h") in ("/", ""):
-                err = ("redirected to homepage — search URL rejected "
-                       "(city id likely stale/invalid)")
+                st = {}
+            if st and want_host in (st.get("d") or ""):     # not the previous page still showing
+                if merchant == "agoda" and st.get("h") in ("/", ""):
+                    err = ("redirected to homepage — search URL rejected "
+                           "(city id likely stale/invalid)")
+                    break
+                n = st.get("n") or 0
+                if n > 0 and n == prev_n and st.get("y") == prev_y:                   # cards present and no more arriving
+                    settled = True
+                    break
+                prev_n, prev_y = n, st.get("y")
+            if time.time() >= deadline:
                 break
-            if (st.get("n") or 0) > 0:
-                settled = True
-                break
+            time.sleep(0.4)
         if err:
             raise RuntimeError(err)
-        if not settled:
-            time.sleep(spec["settle"])
+        if not settled and (prev_n or 0) == 0:
+            # nothing rendered by max_wait: give the page its old settle window, polling for cards
+            _wait_for(lambda: (json.loads(_ev(cdp, card_js) or "{}").get("n") or 0) > 0, spec["settle"], 0.4)
+        sig_js = "JSON.stringify([document.scrollingElement.scrollHeight,%s])" % (probe or "0")
         for y in spec["scrolls"]:
-            cdp("Runtime.evaluate", {"expression": f"window.scrollTo(0,{y})"}); time.sleep(2)
+            cdp("Runtime.evaluate", {"expression": f"window.scrollTo(0,{y})"})
+            _wait_stable(cdp, sig_js, 3.0, need=3, min_wait=1.2)   # was a blind sleep(2) per scroll
+        if probe:
+            # Lazy-loaded cards can arrive late when three sites load at once (Las Vegas, 18 Dec 2026:
+            # Booking 19 cards instead of 36 in some parallel runs). Keep scrolling to the bottom until
+            # the card count stops growing twice in a row, waiting up to 4 s for each new batch.
+            cnt = lambda: _ev(cdp, probe) or 0
+            n_prev, flat = cnt(), 0
+            for _ in range(8):
+                cdp("Runtime.evaluate", {"expression": "window.scrollTo(0,document.scrollingElement.scrollHeight)"})
+                _wait_for(lambda: cnt() > n_prev, 4.0, 0.3)
+                n_now = cnt()
+                flat = flat + 1 if n_now <= n_prev else 0
+                _dbg(f"{merchant} cards after bottom scroll: {n_now}")
+                if flat >= 2:
+                    break
+                n_prev = max(n_prev, n_now)
         r = cdp("Runtime.evaluate", {"expression": spec["scrape"], "returnByValue": True})
         raw = json.loads(r.get("result", {}).get("result", {}).get("value") or "[]")
         rows = _normalise(raw, merchant, city, nights, currency)
@@ -1547,6 +1717,8 @@ def _scrape_merchant(merchant, city, checkin, checkout, currency, adults, rooms,
         s.close()
         if not keep_tab:
             _close_tab(tab["id"], port)
+    if err and gerr:                            # Agoda: the DOM fallback failed too; keep both reasons
+        err = f"{err} (GraphQL first: {gerr})"
     return rows, err, url
 
 
@@ -1604,6 +1776,11 @@ def _group_offers(all_rows):
     return hotels
 
 
+# Bump when the result shape or meaning changes, so verify() never serves a cached result from an
+# older version (3: Trip.com all-in totals, fees_basis, room_match/room_match_vs on offers).
+_RESULT_SCHEMA = 3
+
+
 def verify(city, checkin, checkout, currency=None, private_only=False, port=None,
            adults=1, rooms=1, children=0, min_score=None, stars=None, amenities=None,
            nflt_extra=None, cache_ttl=3600, keep_tab=False, landmark=None, landmark_top=10,
@@ -1625,7 +1802,7 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
     if not merchants:
         raise ValueError(f"no valid merchants; choose from {sorted(MERCHANTS)} or 'all'")
 
-    key = ("hotel_verify", city, checkin, checkout, currency, private_only, adults,
+    key = ("hotel_verify", _RESULT_SCHEMA, city, checkin, checkout, currency, private_only, adults,
            rooms, children, min_score, tuple(stars or ()), tuple(amenities or ()), nflt_extra,
            landmark, landmark_top, merchants, max_km, arrive, arrive_top)
     hit = cache_get(key, ttl=cache_ttl)
@@ -1634,7 +1811,7 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
 
     # health check
     try:
-        v = urllib.request.urlopen(f"http://localhost:{port}/json/version", timeout=4).read()
+        v = urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=4).read()
         assert b"Browser" in v
     except Exception as e:
         raise RuntimeError(f"No browser answers on port {port} ({e}). Leave out --port to let "
@@ -1649,11 +1826,31 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
     nights = max(1, (date(y2, m2, d2) - date(y1, m1, d1)).days)
 
     all_rows, per_merchant, errors = [], {}, {}
-    for m in merchants:
-        rows, err, url = _scrape_merchant(m, city, checkin, checkout, currency, adults,
-                                          rooms, children, nflt, nights, port, keep_tab,
-                                          private_only=private_only, min_score=min_score,
-                                          max_km=max_km)
+    # Merchants run concurrently, one fresh tab (own websocket) each, when there is more than one
+    # and the caller did not ask to keep the tab. A single merchant keeps the old reused-tab path.
+    par = len(merchants) > 1 and not keep_tab
+
+    def _run(m):
+        return _scrape_merchant(m, city, checkin, checkout, currency, adults,
+                                rooms, children, nflt, nights, port, keep_tab,
+                                private_only=private_only, min_score=min_score,
+                                max_km=max_km, fresh=par)
+    if par:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(merchants)) as ex:
+            futs = {m: ex.submit(_run, m) for m in merchants}
+            outs = {}
+            for m, f in futs.items():
+                try:
+                    outs[m] = f.result()
+                except Exception as e:          # _scrape_merchant should never raise; belt and braces
+                    outs[m] = ([], f"{type(e).__name__}: {e}", "")
+    else:
+        outs = {m: _run(m) for m in merchants}
+    raw_counts = {}
+    for m in merchants:                         # merge in the requested order: display tiebreak stays stable
+        rows, err, url = outs[m]
+        raw_counts[m] = len(rows)
         # Booking's nflt privacy tokens are a hint too (16 Dec 2026: a "1 bunk bed" DORM row came back
         # under privacy_type=3/4), so the room-type filter runs for every merchant
         if private_only:
@@ -1684,47 +1881,36 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
     # --- landmark distance: geocode once, then walk-route the top-N cheapest ---
     landmark_coord = None
     if landmark:
-        tab, _created = _open_or_reuse_tab(port)
-        time.sleep(1)
-        page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
-                     if t["id"] == tab["id"]), tab)
-        s = _ws(page, port); cdp = _mk(s)
-        try:
-            q = landmark if "," in landmark else f"{landmark}, {city}"
-            landmark_coord = _geocode(q)
-            if landmark_coord:
-                for h in rows[:max(0, landmark_top)]:
-                    # Agoda/Trip.com rows already carry WGS84 coords -> no page load
-                    hc = ((h["lat"], h["lon"]) if h.get("lat") is not None and h.get("lon") is not None
-                          else _hotel_coords(h["url"], cdp))
-                    if hc:
-                        m_, mins = _walk_route(hc[0], hc[1], landmark_coord[0], landmark_coord[1])
-                        h["landmark_m"] = m_
-                        h["landmark_walk_min"] = mins
-        finally:
-            s.close()
-            if not keep_tab:
-                _close_tab(tab["id"], port)
+        q = landmark if "," in landmark else f"{landmark}, {city}"
+        landmark_coord = _geocode(q)
+        if landmark_coord:
+            def _lm(h, get_cdp):
+                # Agoda/Trip.com rows already carry WGS84 coords -> no page load
+                hc = ((h["lat"], h["lon"]) if h.get("lat") is not None and h.get("lon") is not None
+                      else _hotel_coords(h["url"], get_cdp()))
+                if hc:
+                    m_, mins = _walk_route(hc[0], hc[1], landmark_coord[0], landmark_coord[1])
+                    h["landmark_m"] = m_
+                    h["landmark_walk_min"] = mins
+            _per_hotel(rows[:max(0, landmark_top)], _lm, port)
 
     # --- check-in window vs landing time: read off the Booking property page of the top-N ---
     if arrive:
-        tab, _created = _open_or_reuse_tab(port)
-        time.sleep(1)
-        page = next((t for t in json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
-                     if t["id"] == tab["id"]), tab)
-        s = _ws(page, port); cdp = _mk(s)
-        try:
-            for h in rows[:max(0, arrive_top)]:
-                burl = next((o["url"] for o in h.get("offers", [])
-                             if o["merchant"] == "booking" and o["url"]), None)
-                info = _checkin_info(burl, cdp) if burl else None
-                h["checkin_window"] = (info or {}).get("window")
-                h["desk24_tag"] = bool((info or {}).get("desk24"))
-                h["lockout"] = _lockout(h["checkin_window"], arrive) if burl else "unchecked"
-        finally:
-            s.close()
-            if not keep_tab:
-                _close_tab(tab["id"], port)
+        def _arr(h, get_cdp):
+            # start as "unchecked": if anything below raises (_attach, page load), the hotel must not
+            # print like one with no check-in problem
+            h.update(checkin_window=None, desk24_tag=False, lockout="unchecked", checkin_note="check failed")
+            burl = next((o["url"] for o in h.get("offers", [])
+                         if o["merchant"] == "booking" and o["url"]), None)
+            if not burl:
+                h["checkin_note"] = "not on Booking"
+                return
+            info = _checkin_info(burl, get_cdp())
+            h.pop("checkin_note", None)
+            h["checkin_window"] = (info or {}).get("window")
+            h["desk24_tag"] = bool((info or {}).get("desk24"))
+            h["lockout"] = _lockout(h["checkin_window"], arrive)
+        _per_hotel(rows[:max(0, arrive_top)], _arr, port)
 
     result = {"city": city, "checkin": checkin, "checkout": checkout,
               "nights": nights, "currency": currency, "count": len(rows), "hotels": rows,
@@ -1734,7 +1920,16 @@ def verify(city, checkin, checkout, currency=None, private_only=False, port=None
     if landmark:
         result["landmark"] = landmark
         result["landmark_coord"] = list(landmark_coord) if landmark_coord else None
-    cache_set(key, result)
+    # Do not cache a result that may be incomplete: a merchant error, or a merchant that returned
+    # nothing (or only a sliver) while another returned a full list, would otherwise be served for
+    # cache_ttl. The result is still returned.
+    counts = [c for c in raw_counts.values()]
+    thin = (len(counts) > 1 and max(counts) >= 10 and
+            any(c < max(2, max(counts) // 5) for c in counts))
+    if not errors and not thin and min(counts or [0]) > 0:
+        cache_set(key, result)
+    else:
+        result["not_cached"] = ("merchant error" if errors else "a merchant returned no/very few rows")
     return result
 
 
@@ -1743,7 +1938,7 @@ def cleanup_tabs(port=None):
     Google Hotels entity pages, and our tagged blank). Returns count closed."""
     try:
         port = _port(port)
-        targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=5))
+        targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5))
     except Exception:
         return 0
     pats = ("booking.com/searchresults", "google.com/travel/hotels/entity", "#ftp-hotel-verify")
@@ -1918,7 +2113,7 @@ def main(argv):
                          + (" (page also tags a 24h desk: ask the property)" if h.get("desk24_tag") else ""))
         elif lk == "OK":        flags.append(f"✓check-in {h['checkin_window']}")
         elif lk == "?":         flags.append("?check-in window unreadable")
-        elif lk == "unchecked": flags.append("?check-in not checked (not on Booking)")
+        elif lk == "unchecked": flags.append(f"?check-in not checked ({h.get('checkin_note') or 'not on Booking'})")
         nb = h["neighborhood"] or "—"
         win = ""
         if len(res.get("merchants", [])) > 1:
