@@ -95,7 +95,9 @@ def _skiplagged(dep, arr, date, ret, o):
 def _wego(dep, arr, date, ret, o):
     from wego import wego_flights
     r = wego_flights(dep, arr, date, ret, currency=o["currency"], site=o["site"], adults=o["adults"],
-                     children=o["children"], cabin=o["cabin"], direct_only=o["direct_only"])
+                     children=o["children"], cabin=o["cabin"], direct_only=o["direct_only"],
+                     budget_s=o.get("wego_budget"))
+    o["_wego_partial"] = bool(r.get("partial"))
     return [{**x, "self_transfer": None, "direct": first_party(x["seller_info"])} for x in r["rows"]]
 
 
@@ -171,7 +173,7 @@ def _keep(r, arr, o):
 def best_fares(dep, arr, date, ret=None, *, currency=None, site=None, adults=None, children=None,
                cabin=None, wego=None, skiplagged=None, bags=None, cache_ttl=3600, max_hours=None,
                max_stops=None, no_self_transfer=None, direct_only=None, airlines=None,
-               depart_after=None, depart_before=None, sort="price", ground=False, kiwi=None):
+               depart_after=None, depart_before=None, sort="price", ground=False, kiwi=None, wego_budget=None):
     """Any argument left as None takes the user's setting (settings.py)."""
     st = S.load()
     currency = S.cur(currency)
@@ -188,7 +190,7 @@ def best_fares(dep, arr, date, ret=None, *, currency=None, site=None, adults=Non
              children=children, cabin=cabin, cache_ttl=cache_ttl, direct_only=direct_only,
              max_stops=max_stops, max_hours=max_hours, no_self_transfer=no_self_transfer,
              airlines=[a.strip().upper() for a in airlines.split(",")] if isinstance(airlines, str) else airlines,
-             depart_after=depart_after, depart_before=depart_before, ground=ground)
+             depart_after=depart_after, depart_before=depart_before, ground=ground, wego_budget=wego_budget or None)
     o["bags"] = bags
     pax = adults + children
     jobs = {"google": _google}
@@ -217,6 +219,8 @@ def best_fares(dep, arr, date, ret=None, *, currency=None, site=None, adults=Non
                 note = "ok"
                 if name == "google" and any(r.get("page") for r in results[name]):
                     note = "partial: Google RPC faulted, read its thin results page"
+                if name == "wego" and o.get("_wego_partial"):
+                    note = "wego partial: stopped before Wego finished (budget or results stable), cheaper sellers may be missing"
                 status[name] = {"ok": True, "rows": len(results[name]), "note": note,
                                 "secs": secs}
             except SearchBackendError as e:
@@ -354,6 +358,7 @@ def _main(argv):
                     help="also show travel-agency fares (Kiwi.com, Skiplagged, agencies on Wego), labelled")
     ap.add_argument("--sort", default="price", choices=["price", "duration"])
     ap.add_argument("--no-wego", action="store_true", help="skip Wego (~25 s faster)")
+    ap.add_argument("--wego-budget", type=float, default=0, help="quick mode: use Wego's partial results after N s (default 0 = wait for the full search; 20 s measured 18 Dec 2026: ~25 s faster but missed fares up to 11 cheaper)")
     ap.add_argument("--ground", action="store_true", help="keep bus/train options Wego mixes in")
     ap.add_argument("--no-skiplagged", action="store_true")
     ap.add_argument("--flex", type=int, default=0, help="find the cheapest day within +/- N days, then search it")
@@ -385,7 +390,7 @@ def _main(argv):
                    max_stops=a.max_stops, no_self_transfer=a.no_self_transfer,
                    direct_only=False if a.agencies else a.direct_only,
                    airlines=a.airlines, depart_after=a.depart_after, depart_before=a.depart_before, sort=a.sort,
-                   ground=a.ground, kiwi=False if a.no_kiwi else None)
+                   ground=a.ground, kiwi=False if a.no_kiwi else None, wego_budget=a.wego_budget)
     if a.json:
         print(json.dumps({**r, "rows": r["rows"][:a.top]}, ensure_ascii=False, default=list)); return 0
     cur, pax = r["currency"], r["pax"]

@@ -58,7 +58,7 @@ def _keys(trip_id):
 
 
 def wego_flights(dep, arr, date, ret=None, *, currency=None, site=None, adults=1, children=0,
-                 cabin="economy", page_size=50, max_reads=6, direct_only=False, max_stops=None):
+                 cabin="economy", page_size=50, max_reads=6, direct_only=False, max_stops=None, budget_s=None):
     """Cheapest-first rows. key = outbound flight numbers, then '|' and the return flights."""
     currency = _cur(currency)
     site = (site or __import__('settings').get('country') or 'US').upper()
@@ -79,10 +79,30 @@ def wego_flights(dep, arr, date, ret=None, *, currency=None, site=None, adults=1
     if filters:
         base["filters"] = dict(filters)
     reads = 0
+    # Honour the API's pollAgainInSeconds hint (floor 2 s, was 5 s). Stop when the API says complete,
+    # when two reads in a row return the same rows (results stopped growing), or when budget_s is spent.
+    t_start = time.time()
+    partial = False
+    prev = None
     while sc.get("status") != "complete" and reads < max_reads:
-        time.sleep(max(5, sc.get("pollAgainInSeconds") or 5))
+        wait = max(2.0, float(sc.get("pollAgainInSeconds") or 2))
+        if budget_s is not None and time.time() - t_start + wait > budget_s:
+            partial = bool(sc.get("trips"))
+            if not partial:
+                wait = max(0.0, budget_s - (time.time() - t_start))  # nothing yet: one last wait
+            else:
+                break
+        time.sleep(wait)
         sc = c.call("flights_search", base)
         reads += 1
+        sig = (len(sc.get("trips") or []), (sc.get("metadata") or {}).get("totalCandidates"),
+               (sc.get("trips") or [{}])[0].get("pricePerPerson"))
+        if sig[0] and sig == prev:
+            break
+        prev = sig
+        if budget_s is not None and time.time() - t_start >= budget_s and sc.get("status") != "complete":
+            partial = bool(sc.get("trips"))
+            break
     fo = sc.get("filterOptions") or {}
     options = fo.get("bookingSites") or []
     airline_names = [a.get("name") for a in fo.get("airlines") or []]
@@ -118,7 +138,7 @@ def wego_flights(dep, arr, date, ret=None, *, currency=None, site=None, adults=1
     rows.sort(key=lambda r: r["price"])
     meta = sc.get("metadata") or {}
     return {"rows": rows, "status": sc.get("status"), "reads": reads, "total": meta.get("totalCandidates"),
-            "search_id": sid, "direct_only": bool(direct_only and options),
+            "partial": sc.get("status") != "complete", "search_id": sid, "direct_only": bool(direct_only and options),
             "sellers": [{"code": o["code"], "from": o.get("price"),
                          "info": seller_info(o["code"], o.get("name"), airline_names)} for o in options]}
 

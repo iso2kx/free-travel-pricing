@@ -353,7 +353,10 @@ by default. If an airline's own site is hidden, add its domain to `airline_direc
 - **Wego prices one figure per person.** Totals with children are estimates. Google prices
   children exactly.
 - **A full flight search takes about 40 seconds**, because Wego collects prices from many
-  sellers. Google alone takes a few seconds. Use `--no-wego` for a fast search.
+  sellers. Google alone takes a few seconds. Use `--no-wego` for a fast search, or
+  `--wego-budget 20` to use the Wego prices that arrived within 20 seconds. Those rows are marked
+  `wego partial`. In a test, a 20-second budget missed fares that were up to 11 cheaper, so the
+  default is the full search.
 - **Wego allows about 10 new searches per minute and 500 per day** (per user or IP address).
   Do not run one search per date or per airport in a loop.
 - **The airline list is small** (39 airline websites). The tool also matches a seller's domain to

@@ -34,6 +34,7 @@ An agent or a cron job never sees a prompt: it gets the defaults and one notice 
 ```bash
 # Flights, airline-sold fares from Google + Wego, merged by flight number (~40 s; --no-wego faster)
 python3 scripts/best_fares.py JFK LHR 2027-03-10
+python3 scripts/best_fares.py JFK LHR 2027-03-10 --wego-budget 20   # quick: Wego rows marked 'wego partial'; may miss cheaper fares
 python3 scripts/best_fares.py JFK LHR 2027-03-10 2027-03-17 --adults 2 --children 1
 python3 scripts/best_fares.py JFK LHR 2027-03-10 --flex 3          # cheapest day within +/-3
 python3 scripts/best_fares.py JFK LHR 2027-03-10 --bags 1          # adds the checked-bag fee
