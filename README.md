@@ -1,4 +1,4 @@
-# free-travel-pricing
+# travelsleuth
 
 Compare the same hotel across booking sites with the real total, fees included. Let an AI agent
 judge hotels from their photos, guest photos and the problems that guests report. Watch a booked
@@ -6,6 +6,7 @@ hotel for a price drop. Flights come from the airlines' own fares. No API key an
 
 It is a skill for AI agents (a `SKILL.md` file plus Python scripts). The scripts also work as
 normal command-line tools.
+It installs as the `free-travel-pricing` skill.
 
 ## What it does
 
